@@ -36,9 +36,15 @@ final class VolumeMonitor: @unchecked Sendable {
     func stop() {
         if let observer = mountObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            mountObserver = nil
         }
         if let observer = unmountObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            unmountObserver = nil
         }
+    }
+
+    deinit {
+        stop()
     }
 }

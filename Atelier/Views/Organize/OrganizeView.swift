@@ -246,11 +246,14 @@ struct OrganizeView: View {
     }
 
     private func row(for item: OrganizePlanItem) -> some View {
-        let idx = plan.firstIndex(where: { $0.id == item.id }) ?? 0
-        return HStack(spacing: 10) {
+        HStack(spacing: 10) {
             Toggle("", isOn: Binding(
-                get: { plan[idx].selected },
-                set: { plan[idx].selected = $0 }
+                get: { plan.first(where: { $0.id == item.id })?.selected ?? false },
+                set: { newValue in
+                    if let idx = plan.firstIndex(where: { $0.id == item.id }) {
+                        plan[idx].selected = newValue
+                    }
+                }
             ))
             .labelsHidden()
             .disabled(item.conflict)

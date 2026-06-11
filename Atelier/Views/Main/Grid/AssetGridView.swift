@@ -35,8 +35,7 @@ struct AssetGridView: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSScrollView, context: Context) {
         let coordinator = context.coordinator
-        let assetsChanged = coordinator.assets.count != assets.count ||
-            coordinator.assets.first?.id != assets.first?.id
+        let assetsChanged = coordinator.assets.map(\.id) != assets.map(\.id)
         let blurChanged = coordinator.isBlurred != isBlurred
 
         coordinator.assets = assets

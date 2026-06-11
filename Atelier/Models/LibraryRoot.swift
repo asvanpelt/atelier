@@ -31,7 +31,7 @@ struct LibraryRoot: Codable {
     }
 }
 
-extension LibraryRoot: FetchableRecord, PersistableRecord, TableRecord {
+extension LibraryRoot: FetchableRecord, MutablePersistableRecord, TableRecord {
     static let databaseTableName = "library_roots"
 
     mutating func didInsert(_ inserted: InsertionSuccess) {

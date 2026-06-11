@@ -1,32 +1,41 @@
 import GRDB
 
 enum M002_VectorTables {
+    // La migración quedó vacía a propósito: una migración condicional se
+    // registra como aplicada aunque no cree nada, y las tablas no se crearían
+    // nunca en instalaciones existentes. La creación vive ahora en
+    // ensureVectorTables, que corre en cada arranque de forma idempotente.
     static func migrate(_ db: GRDB.Database) throws {
-        let vecAvailable = sqliteVecAvailable(db)
-        if !vecAvailable {
-            Logger.database.warning("sqlite-vec no está disponible. Las tablas vectoriales no se crearán.")
-            return
+        // Se mantiene registrada para no romper el historial del migrador.
+    }
+
+    static func ensureVectorTables(_ pool: DatabasePool) throws {
+        try pool.write { db in
+            guard sqliteVecAvailable(db) else {
+                Logger.database.warning("sqlite-vec no está disponible. Las tablas vectoriales no se crearán.")
+                return
+            }
+
+            try db.execute(sql: """
+                CREATE VIRTUAL TABLE IF NOT EXISTS face_embeddings USING vec0(
+                    embedding FLOAT[128]
+                )
+                """)
+
+            try db.execute(sql: """
+                CREATE VIRTUAL TABLE IF NOT EXISTS clip_embeddings USING vec0(
+                    embedding FLOAT[512]
+                )
+                """)
+
+            try db.execute(sql: """
+                CREATE VIRTUAL TABLE IF NOT EXISTS vision_embeddings USING vec0(
+                    embedding FLOAT[768]
+                )
+                """)
+
+            Logger.database.info("Tablas vectoriales disponibles")
         }
-
-        try db.execute(sql: """
-            CREATE VIRTUAL TABLE face_embeddings USING vec0(
-                embedding FLOAT[128]
-            )
-            """)
-
-        try db.execute(sql: """
-            CREATE VIRTUAL TABLE clip_embeddings USING vec0(
-                embedding FLOAT[512]
-            )
-            """)
-
-        try db.execute(sql: """
-            CREATE VIRTUAL TABLE vision_embeddings USING vec0(
-                embedding FLOAT[768]
-            )
-            """)
-
-        Logger.database.info("Tablas vectoriales creadas correctamente")
     }
 
     private static func sqliteVecAvailable(_ db: GRDB.Database) -> Bool {

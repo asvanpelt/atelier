@@ -63,6 +63,12 @@ enum SourceDetector {
         if (try? instagramCdn.wholeMatch(in: name)) != nil {
             return SourceDetectionResult(source: .instagramCdn, account: nil)
         }
+        // Los patrones con prefijo conocido van antes que el de Twitter, que
+        // es genérico (15 caracteres alfanuméricos) y casaría nombres como
+        // IMG_20240101_12.jpg.
+        if (try? screenshotAndroid.firstMatch(in: name)) != nil {
+            return SourceDetectionResult(source: .screenshotAndroid, account: nil)
+        }
         if (try? twitter.wholeMatch(in: name)) != nil {
             return SourceDetectionResult(source: .twitter, account: nil)
         }
@@ -77,9 +83,6 @@ enum SourceDetector {
         }
         if (try? gemini.firstMatch(in: name)) != nil {
             return SourceDetectionResult(source: .gemini, account: nil)
-        }
-        if (try? screenshotAndroid.firstMatch(in: name)) != nil {
-            return SourceDetectionResult(source: .screenshotAndroid, account: nil)
         }
 
         return SourceDetectionResult(source: .unknown, account: nil)

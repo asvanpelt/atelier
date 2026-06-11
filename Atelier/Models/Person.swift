@@ -27,7 +27,7 @@ struct Person: Codable {
 
 extension Person: Identifiable {}
 
-extension Person: FetchableRecord, PersistableRecord, TableRecord {
+extension Person: FetchableRecord, MutablePersistableRecord, TableRecord {
     static let databaseTableName = "persons"
 
     mutating func didInsert(_ inserted: InsertionSuccess) {

@@ -17,73 +17,99 @@ struct LightboxView: View {
     @State private var isDraggingPan: Bool = false
     @State private var displayedImage: NSImage?
     @State private var displayedImageIsFull: Bool = false
+    @State private var cursorPushed: Bool = false
 
     private let minZoom: CGFloat = 1.0
     private let maxZoom: CGFloat = 8.0
 
     var body: some View {
-        if selectedIndex < assets.count {
-            let asset = assets[selectedIndex]
-
-            VStack(spacing: 0) {
-                header(asset: asset)
-
-                if asset.mediaType == .video {
-                    videoPlayer(asset: asset)
-                } else if let image = displayedImage {
-                    zoomableImage(image)
-                        .padding()
-                        .layoutPriority(1)
-                } else {
-                    placeholder
+        Group {
+            if selectedIndex < assets.count {
+                mainContent(asset: assets[selectedIndex])
+            } else {
+                // Último recurso: la lista cambió y el índice quedó fuera de rango.
+                VStack(spacing: 12) {
+                    Image(systemName: "photo")
+                        .font(.largeTitle)
+                        .foregroundStyle(.secondary)
+                    Button("Cerrar", action: onClose)
+                        .keyboardShortcut(.cancelAction)
                 }
-
-                infoBar(asset: asset)
+                .padding(40)
             }
-            .frame(width: idealSize(for: asset).width, height: idealSize(for: asset).height)
-            .background(.ultraThickMaterial)
-            .background(glassTint)
-            .focusable()
-            .focused($isFocused)
-            .onAppear {
-                isFocused = true
-                Task { await loadFullImage(for: asset) }
-            }
-            .onKeyPress(.leftArrow) {
-                navigate(by: -1)
-                return .handled
-            }
-            .onKeyPress(.rightArrow) {
-                navigate(by: 1)
-                return .handled
-            }
-            .onKeyPress(.escape) {
+        }
+        .onChange(of: assets.count) { _, newCount in
+            if newCount == 0 {
                 onClose()
-                return .handled
+            } else {
+                selectedIndex = min(selectedIndex, newCount - 1)
             }
-            .onKeyPress(.space) {
-                togglePlayPause()
-                return .handled
+        }
+    }
+
+    @ViewBuilder
+    private func mainContent(asset: Asset) -> some View {
+        VStack(spacing: 0) {
+            header(asset: asset)
+
+            if asset.mediaType == .video {
+                videoPlayer(asset: asset)
+            } else if let image = displayedImage {
+                zoomableImage(image)
+                    .padding()
+                    .layoutPriority(1)
+            } else {
+                placeholder
             }
-            .onCopyCommand {
-                let asset = assets[selectedIndex]
-                guard asset.mediaType == .image else { return [] }
-                copyImage(asset: asset)
-                return []
+
+            infoBar(asset: asset)
+        }
+        .frame(width: idealSize(for: asset).width, height: idealSize(for: asset).height)
+        .background(.ultraThickMaterial)
+        .background(glassTint)
+        .focusable()
+        .focused($isFocused)
+        .onAppear {
+            isFocused = true
+            Task { await loadFullImage(for: asset) }
+        }
+        .onKeyPress(.leftArrow) {
+            navigate(by: -1)
+            return .handled
+        }
+        .onKeyPress(.rightArrow) {
+            navigate(by: 1)
+            return .handled
+        }
+        .onKeyPress(.escape) {
+            onClose()
+            return .handled
+        }
+        .onKeyPress(.space) {
+            togglePlayPause()
+            return .handled
+        }
+        .onCopyCommand {
+            let asset = assets[selectedIndex]
+            guard asset.mediaType == .image else { return [] }
+            copyImage(asset: asset)
+            return []
+        }
+        .onChange(of: selectedIndex) { _, _ in
+            updatePlayer()
+            resetZoom()
+            let currentAsset = assets[selectedIndex]
+            Task { await loadFullImage(for: currentAsset) }
+        }
+        .onDisappear {
+            player?.pause()
+            player?.replaceCurrentItem(with: nil)
+            player = nil
+            if cursorPushed {
+                NSCursor.pop()
+                cursorPushed = false
             }
-            .onChange(of: selectedIndex) { _, _ in
-                updatePlayer()
-                resetZoom()
-                let currentAsset = assets[selectedIndex]
-                Task { await loadFullImage(for: currentAsset) }
-            }
-            .onDisappear {
-                player?.pause()
-                player?.replaceCurrentItem(with: nil)
-                player = nil
-                for _ in 0..<8 { NSCursor.pop() }
-                NSCursor.arrow.set()
-            }
+            NSCursor.arrow.set()
         }
     }
 
@@ -145,9 +171,13 @@ struct LightboxView: View {
                     .animation(.interactiveSpring(response: 0.18, dampingFraction: 0.85), value: zoom)
                     .onHover { hovering in
                         if hovering && zoom > 1.0 {
-                            (isDraggingPan ? NSCursor.closedHand : NSCursor.openHand).push()
-                        } else {
+                            if !cursorPushed {
+                                (isDraggingPan ? NSCursor.closedHand : NSCursor.openHand).push()
+                                cursorPushed = true
+                            }
+                        } else if cursorPushed {
                             NSCursor.pop()
+                            cursorPushed = false
                         }
                     }
                     .gesture(
@@ -256,6 +286,11 @@ struct LightboxView: View {
         let newPlayer = await Task.detached(priority: .userInitiated) {
             AVPlayer(url: url)
         }.value
+        // Si la tarea fue cancelada mientras se creaba el player, descartarlo.
+        guard !Task.isCancelled else {
+            newPlayer.pause()
+            return
+        }
         guard selectedIndex < assets.count,
               assets[selectedIndex].id == targetId else {
             newPlayer.pause()
@@ -344,6 +379,9 @@ struct LightboxView: View {
         let full: NSImage? = await Task.detached(priority: .userInitiated) {
             NSImage(contentsOf: url)
         }.value
+
+        // Si la tarea fue cancelada mientras se cargaba, descartar el resultado.
+        guard !Task.isCancelled else { return }
 
         // Sólo aplicar si el usuario no navegó a otro asset mientras tanto.
         guard selectedIndex < assets.count,
@@ -444,6 +482,12 @@ final class ScrollCatcherView: NSView {
             self.onScroll?(delta, event.modifierFlags)
             return nil
         }
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        // Al salir de la ventana, eliminar el monitor para no dejarlo colgado.
+        if newWindow == nil { removeMonitor() }
+        super.viewWillMove(toWindow: newWindow)
     }
 
     private func removeMonitor() {

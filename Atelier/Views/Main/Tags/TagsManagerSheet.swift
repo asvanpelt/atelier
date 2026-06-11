@@ -452,7 +452,7 @@ struct TagsManagerSheet: View {
         guard !value.isEmpty else { return }
         tag.value = value
         tag.namespace = ns.isEmpty ? nil : ns
-        tag.color = "\(Double(NSColor(renameColor).hueComponent))"
+        tag.color = "\(Double(NSColor(renameColor).usingColorSpace(.sRGB)?.hueComponent ?? 0))"
         do {
             try await tagRepo.update(tag)
             showRename = false

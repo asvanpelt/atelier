@@ -16,12 +16,20 @@ final class FileWatcher: @unchecked Sendable {
         watchedURLs = urls
         lastCheck = [:]
 
-        pollingTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            repeat {
-                self.checkForChanges()
+        // La enumeración recursiva corre fuera del main thread (con
+        // bibliotecas grandes congelaba la UI cada ciclo); el callback
+        // vuelve al MainActor.
+        pollingTask = Task.detached(priority: .utility) { [weak self] in
+            // La primera pasada solo registra el estado actual sin notificar:
+            // antes reportaba la biblioteca entera y provocaba un re-escaneo
+            // completo de todos los roots al poco de arrancar.
+            self?.checkForChanges(notify: false)
+            while !Task.isCancelled {
+                guard let self else { return }
                 try? await Task.sleep(for: .seconds(self.scanInterval))
-            } while !Task.isCancelled
+                guard !Task.isCancelled else { return }
+                self.checkForChanges(notify: true)
+            }
         }
     }
 
@@ -32,16 +40,17 @@ final class FileWatcher: @unchecked Sendable {
     }
 
     func triggerScan() {
-        checkForChanges()
+        checkForChanges(notify: true)
     }
 
-    private func checkForChanges() {
+    private func checkForChanges(notify: Bool) {
         let fsItems = watchedURLs.flatMap { root in
             allMediaFiles(in: root)
         }
 
-        if !fsItems.isEmpty {
-            onChange?(fsItems)
+        guard notify, !fsItems.isEmpty, let onChange else { return }
+        Task { @MainActor in
+            onChange(fsItems)
         }
     }
 
@@ -63,7 +72,9 @@ final class FileWatcher: @unchecked Sendable {
             if lastMod == nil || currentMod != lastMod {
                 files.append(fileURL)
             }
-            lastCheck[fileURL] = currentMod
+            // Sin fecha legible se guarda un centinela: asignar nil borraría
+            // la clave y el archivo se reportaría como nuevo en cada pasada.
+            lastCheck[fileURL] = currentMod ?? .distantPast
         }
 
         return files

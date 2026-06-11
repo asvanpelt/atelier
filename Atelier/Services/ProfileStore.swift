@@ -69,14 +69,17 @@ final class ProfileStore {
             throw ProfileError.cannotDeleteLast
         }
         guard let idx = profiles.firstIndex(where: { $0.id == id }) else { return }
-        let dir = AppConstants.profileDir(for: id)
-        try? FileManager.default.removeItem(at: dir)
+        // Primero se persiste el índice sin el perfil y después se borra su
+        // directorio: al revés, un fallo de escritura dejaría el índice
+        // apuntando a datos ya destruidos.
         profiles.remove(at: idx)
         if activeProfileID == id {
             activeProfileID = profiles[0].id
             UserDefaults.standard.set(activeProfileID.uuidString, forKey: Self.activeKey)
         }
         persist()
+        let dir = AppConstants.profileDir(for: id)
+        try? FileManager.default.removeItem(at: dir)
     }
 
     func setActive(_ id: UUID) {

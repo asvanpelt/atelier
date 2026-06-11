@@ -70,7 +70,10 @@ actor ThumbnailService {
             .appendingPathComponent("\(size)", isDirectory: true)
             .appendingPathComponent(hashPrefix, isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("\(asset.id ?? 0).jpg")
+        // El nombre incluye el hash completo además del id para que un asset
+        // sin id persistido no colisione en "0.jpg" con otros del mismo prefijo.
+        let identifier = asset.id.map(String.init) ?? asset.fileHash
+        return dir.appendingPathComponent("\(identifier).jpg")
     }
 
     private func generateImageThumbnail(source: URL, destination: URL, size: Int) async throws {

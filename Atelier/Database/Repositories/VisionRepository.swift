@@ -72,16 +72,36 @@ final class VisionRepository: @unchecked Sendable {
     }
 
     func searchOCR(query: String) async throws -> [Int64] {
+        // FTS5 interpreta comillas, operadores y prefijos en la cadena MATCH;
+        // se cita cada token para que la entrada del usuario sea literal.
+        let pattern = query
+            .split(whereSeparator: { $0.isWhitespace })
+            .map { "\"" + $0.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
+            .joined(separator: " ")
+        guard !pattern.isEmpty else { return [] }
         let pool = try db.pool
         return try await pool.read { db in
             try Int64.fetchAll(db, sql:
                 "SELECT asset_id FROM ocr_fts WHERE text MATCH ?",
-                arguments: [query]
+                arguments: [pattern]
             )
         }
     }
 
     // MARK: - Face Observations
+
+    // Elimina las detecciones automáticas previas antes de re-analizar un
+    // asset; sin esto cada pasada de Vision duplicaba las caras. Se conservan
+    // las confirmadas o ya asignadas a una persona.
+    func deleteUnconfirmedFaces(assetId: Int64) async throws {
+        let pool = try db.pool
+        try await pool.write { db in
+            try db.execute(
+                sql: "DELETE FROM face_observations WHERE asset_id = ? AND is_confirmed = 0 AND person_id IS NULL",
+                arguments: [assetId]
+            )
+        }
+    }
 
     func saveFaceObservations(_ faces: [FaceObservation]) async throws {
         let pool = try db.pool

@@ -15,6 +15,7 @@ let package = Package(
                 .product(name: "GRDB", package: "GRDB.swift"),
             ],
             path: "Atelier",
+            exclude: ["Info.plist"],
             resources: [.process("Resources")],
             linkerSettings: [
                 .linkedFramework("AVKit"),

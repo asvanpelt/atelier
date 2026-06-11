@@ -15,6 +15,8 @@ final class GridViewModel {
 
     private let assetRepo: AssetRepository
     private let thumbnailService: ThumbnailService
+    // Contador de generación para descartar resultados de cargas viejas.
+    private var loadGeneration = 0
 
     init(assetRepo: AssetRepository, thumbnailService: ThumbnailService) {
         self.assetRepo = assetRepo
@@ -22,18 +24,27 @@ final class GridViewModel {
     }
 
     func load() async {
+        loadGeneration += 1
+        let generation = loadGeneration
         isLoading = true
-        defer { isLoading = false }
+        defer {
+            if generation == loadGeneration { isLoading = false }
+        }
 
         do {
+            let result: [Asset]
             if !searchQuery.isEmpty {
-                assets = try await assetRepo.search(query: searchQuery, rootPath: filterRootPath)
+                result = try await assetRepo.search(query: searchQuery, rootPath: filterRootPath)
             } else if let rootPath = filterRootPath {
-                assets = try await assetRepo.findByRoot(rootPath)
+                result = try await assetRepo.findByRoot(rootPath)
             } else {
-                assets = try await assetRepo.findAll(excludeDeleted: true)
+                result = try await assetRepo.findAll(excludeDeleted: true)
             }
-            totalCount = try await assetRepo.totalCount()
+            let total = try await assetRepo.totalCount()
+            // Descartar si una carga más nueva ya arrancó.
+            guard generation == loadGeneration else { return }
+            assets = result
+            totalCount = total
         } catch {
             Logger.ui.error("Error cargando assets: \(error)")
         }
@@ -45,11 +56,19 @@ final class GridViewModel {
     }
 
     func filterByAssetIds(_ ids: [Int64]) async {
+        loadGeneration += 1
+        let generation = loadGeneration
         isLoading = true
-        defer { isLoading = false }
+        defer {
+            if generation == loadGeneration { isLoading = false }
+        }
         do {
-            assets = try await assetRepo.findByIds(ids)
-            totalCount = try await assetRepo.totalCount()
+            let result = try await assetRepo.findByIds(ids)
+            let total = try await assetRepo.totalCount()
+            // Descartar si una carga más nueva ya arrancó.
+            guard generation == loadGeneration else { return }
+            assets = result
+            totalCount = total
         } catch {
             Logger.ui.error("Error filtrando por ids: \(error)")
         }

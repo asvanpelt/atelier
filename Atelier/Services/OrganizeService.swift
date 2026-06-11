@@ -190,13 +190,28 @@ actor OrganizeService {
                 }
 
                 try fm.moveItem(at: src, to: dst)
+            } catch {
+                Logger.indexing.error("Error moviendo \(src.path) → \(dst.path): \(error)")
+                try? await insertOperation(runId: runId, assetId: assetId, src: src.path, dst: dst.path, status: "failed", error: error.localizedDescription)
+                failed += 1
+                continue
+            }
 
+            do {
                 try await assetRepo.updatePath(id: assetId, newPath: dst.path)
                 try await insertOperation(runId: runId, assetId: assetId, src: src.path, dst: dst.path, status: "applied", error: nil)
                 try await insertPathHistory(assetId: assetId, path: dst.path)
                 succeeded += 1
             } catch {
-                Logger.indexing.error("Error moviendo \(src.path) → \(dst.path): \(error)")
+                // El archivo ya se movió; si la BD no se pudo actualizar hay
+                // que devolverlo a su sitio o el asset queda apuntando a una
+                // ruta inexistente.
+                Logger.indexing.error("Error registrando movimiento \(src.path) → \(dst.path): \(error)")
+                do {
+                    try fm.moveItem(at: dst, to: src)
+                } catch {
+                    Logger.indexing.error("No se pudo revertir el movimiento de \(dst.path): \(error)")
+                }
                 try? await insertOperation(runId: runId, assetId: assetId, src: src.path, dst: dst.path, status: "failed", error: error.localizedDescription)
                 failed += 1
             }

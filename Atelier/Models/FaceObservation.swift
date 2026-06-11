@@ -44,7 +44,7 @@ struct FaceObservation: Codable {
     }
 }
 
-extension FaceObservation: FetchableRecord, PersistableRecord, TableRecord {
+extension FaceObservation: FetchableRecord, MutablePersistableRecord, TableRecord {
     static let databaseTableName = "face_observations"
 
     mutating func didInsert(_ inserted: InsertionSuccess) {

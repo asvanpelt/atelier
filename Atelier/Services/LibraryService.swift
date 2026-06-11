@@ -32,7 +32,7 @@ final class LibraryService {
 
     func addRoot(url: URL) async throws -> LibraryRoot {
         let path = url.standardized.path
-        if let existing = try? await rootRepo.findByPath(path) {
+        if let existing = try await rootRepo.findByPath(path) {
             return existing
         }
 

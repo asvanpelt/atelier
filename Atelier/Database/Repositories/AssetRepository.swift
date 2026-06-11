@@ -8,6 +8,20 @@ final class AssetRepository: @unchecked Sendable {
         self.db = db
     }
 
+    // Patrón LIKE para "archivos bajo este root": con prefijo crudo,
+    // /Fotos también casaría /Fotos2 y %/_ del path actuarían como comodines.
+    private static func likeEscaped(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "%", with: "\\%")
+            .replacingOccurrences(of: "_", with: "\\_")
+    }
+
+    private static func rootPrefixPattern(_ rootPath: String) -> String {
+        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        return likeEscaped(prefix) + "%"
+    }
+
     func findAll(excludeDeleted: Bool = true) async throws -> [Asset] {
         let pool = try db.pool
         return try await pool.read { db in
@@ -89,6 +103,22 @@ final class AssetRepository: @unchecked Sendable {
         }
     }
 
+    // Un archivo movido dentro del root ya fue insertado como asset nuevo por
+    // el upsert (clave: file_path). Para conservar tags/personas del original,
+    // se borra esa fila duplicada y se actualiza el path del asset original,
+    // todo en una transacción (file_path es UNIQUE).
+    func resolveMove(of assetId: Int64, to newPath: String, duplicateId: Int64) async throws {
+        let pool = try db.pool
+        try await pool.write { db in
+            try db.execute(sql: "DELETE FROM ocr_fts WHERE asset_id = ?", arguments: [duplicateId])
+            try db.execute(sql: "DELETE FROM assets WHERE id = ?", arguments: [duplicateId])
+            try db.execute(
+                sql: "UPDATE assets SET file_path = ?, deleted_at = NULL WHERE id = ?",
+                arguments: [newPath, assetId]
+            )
+        }
+    }
+
     func updatePath(id: Int64, newPath: String) async throws {
         let pool = try db.pool
         try await pool.write { db in
@@ -123,7 +153,7 @@ final class AssetRepository: @unchecked Sendable {
         let pool = try db.pool
         return try await pool.read { db in
             try Asset
-                .filter(Asset.Columns.filePath.like("\(rootPath)%"))
+                .filter(Asset.Columns.filePath.like(Self.rootPrefixPattern(rootPath), escape: "\\"))
                 .filter(Asset.Columns.deletedAt == nil)
                 .fetchAll(db)
         }
@@ -220,11 +250,11 @@ final class AssetRepository: @unchecked Sendable {
                 .filter(Asset.Columns.deletedAt == nil)
 
             if let rootPath {
-                request = request.filter(Asset.Columns.filePath.like("\(rootPath)%"))
+                request = request.filter(Asset.Columns.filePath.like(Self.rootPrefixPattern(rootPath), escape: "\\"))
             }
 
-            let pattern = "%\(query)%"
-            request = request.filter(Asset.Columns.filePath.like(pattern))
+            let pattern = "%\(Self.likeEscaped(query))%"
+            request = request.filter(Asset.Columns.filePath.like(pattern, escape: "\\"))
 
             return try request.order(Asset.Columns.importedAt.desc).fetchAll(db)
         }
@@ -234,8 +264,8 @@ final class AssetRepository: @unchecked Sendable {
         let pool = try db.pool
         return try await pool.read { db in
             let paths = try String.fetchAll(db, sql:
-                "SELECT file_path FROM assets WHERE file_path LIKE ? AND deleted_at IS NULL",
-                arguments: ["\(rootPath)%"]
+                "SELECT file_path FROM assets WHERE file_path LIKE ? ESCAPE '\\' AND deleted_at IS NULL",
+                arguments: [Self.rootPrefixPattern(rootPath)]
             )
             return Set(paths)
         }

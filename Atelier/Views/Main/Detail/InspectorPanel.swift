@@ -6,6 +6,7 @@ struct InspectorPanel: View {
     let visionRepo: VisionRepository
     let personRepo: PersonRepository
 
+    @State private var previewImage: NSImage?
     @State private var assetTags: [(tag: Tag, source: String, confidence: Double?)] = []
     @State private var classifications: [VisionClassification] = []
     @State private var ocrText: String?
@@ -30,19 +31,14 @@ struct InspectorPanel: View {
         .frame(width: 260)
         .background(.ultraThinMaterial)
         .task(id: asset.id) {
+            await loadPreviewImage()
             await loadVisionData()
         }
     }
 
     @ViewBuilder
     private var preview: some View {
-        let hashPrefix = String(asset.fileHash.prefix(8))
-        let thumbURL = AppConstants.thumbnailsDir
-            .appendingPathComponent("400")
-            .appendingPathComponent(hashPrefix)
-            .appendingPathComponent("\(asset.id ?? 0).jpg")
-
-        if let image = NSImage(contentsOf: thumbURL) {
+        if let image = previewImage {
             Image(nsImage: image)
                 .resizable()
                 .aspectRatio(contentMode: .fit)
@@ -356,6 +352,19 @@ struct InspectorPanel: View {
     private func copyPath() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(asset.filePath, forType: .string)
+    }
+
+    private func loadPreviewImage() async {
+        let hashPrefix = String(asset.fileHash.prefix(8))
+        let thumbURL = AppConstants.thumbnailsDir
+            .appendingPathComponent("400")
+            .appendingPathComponent(hashPrefix)
+            .appendingPathComponent("\(asset.id ?? 0).jpg")
+
+        // Cargar en background para no bloquear el hilo principal.
+        previewImage = await Task.detached(priority: .userInitiated) {
+            NSImage(contentsOf: thumbURL)
+        }.value
     }
 
     private func loadVisionData() async {

@@ -551,6 +551,7 @@ struct MainWindow: View {
     }
 
     private func scanAll() async {
+        guard !isScanning else { return }
         isScanning = true
         scanCurrent = 0
         scanTotal = 0
@@ -572,6 +573,7 @@ struct MainWindow: View {
     }
 
     private func scanSingle(_ root: LibraryRoot) async {
+        guard !isScanning else { return }
         isScanning = true
         scanCurrent = 0
         scanTotal = 0
@@ -622,7 +624,6 @@ struct MainWindow: View {
     }
 
     private func resetCursor() {
-        for _ in 0..<8 { NSCursor.pop() }
         NSCursor.arrow.set()
     }
 

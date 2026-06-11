@@ -35,9 +35,9 @@ actor VisionService {
             throw VisionError.invalidImage
         }
 
-        let ocr = try await runOCR(on: image)
-        let classifications = try await runClassification(on: image)
-        let faces = try await runFaceDetection(on: image)
+        let ocr = try runOCR(on: image)
+        let classifications = try runClassification(on: image)
+        let faces = try runFaceDetection(on: image)
 
         return VisionPipelineResult(ocr: ocr, classifications: classifications, faces: faces)
     }
@@ -46,122 +46,78 @@ actor VisionService {
         guard let image = loadCGImage(from: url) else {
             throw VisionError.invalidImage
         }
-        return try await runOCR(on: image)
+        return try runOCR(on: image)
     }
 
     func runClassification(url: URL) async throws -> [ClassificationResult] {
         guard let image = loadCGImage(from: url) else {
             throw VisionError.invalidImage
         }
-        return try await runClassification(on: image)
+        return try runClassification(on: image)
     }
 
     func runFaceDetection(url: URL) async throws -> [FaceResult] {
         guard let image = loadCGImage(from: url) else {
             throw VisionError.invalidImage
         }
-        return try await runFaceDetection(on: image)
+        return try runFaceDetection(on: image)
     }
 
-    private func runOCR(on image: CGImage) async throws -> [OCRResult] {
-        try await withCheckedThrowingContinuation { continuation in
-            let request = VNRecognizeTextRequest { request, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                    return
-                }
+    // Las peticiones de Vision se ejecutan de forma síncrona dentro de
+    // perform(); con continuation + completion handler, un error reanudaba
+    // la continuación dos veces (handler y catch) y abortaba el proceso.
 
-                guard let observations = request.results as? [VNRecognizedTextObservation] else {
-                    continuation.resume(returning: [])
-                    return
-                }
+    private func runOCR(on image: CGImage) throws -> [OCRResult] {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = true
+        request.recognitionLanguages = ["es", "en", "fr", "pt", "de", "it"]
+        request.automaticallyDetectsLanguage = true
 
-                var results: [OCRResult] = []
-                for observation in observations {
-                    guard let candidate = observation.topCandidates(1).first else { continue }
-                    if candidate.confidence > 0.3 {
-                        results.append(OCRResult(text: candidate.string, language: nil))
-                    }
-                }
-                continuation.resume(returning: results)
-            }
+        let handler = VNImageRequestHandler(cgImage: image, options: [:])
+        try handler.perform([request])
 
-            request.recognitionLevel = .accurate
-            request.usesLanguageCorrection = true
-            request.recognitionLanguages = ["es", "en", "fr", "pt", "de", "it"]
-            request.automaticallyDetectsLanguage = true
+        guard let observations = request.results else { return [] }
 
-            let handler = VNImageRequestHandler(cgImage: image, options: [:])
-            do {
-                try handler.perform([request])
-            } catch {
-                continuation.resume(throwing: error)
+        var results: [OCRResult] = []
+        for observation in observations {
+            guard let candidate = observation.topCandidates(1).first else { continue }
+            if candidate.confidence > 0.3 {
+                results.append(OCRResult(text: candidate.string, language: nil))
             }
         }
+        return results
     }
 
-    private func runClassification(on image: CGImage) async throws -> [ClassificationResult] {
-        try await withCheckedThrowingContinuation { continuation in
-            let request = VNClassifyImageRequest { request, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                    return
-                }
+    private func runClassification(on image: CGImage) throws -> [ClassificationResult] {
+        let request = VNClassifyImageRequest()
+        let handler = VNImageRequestHandler(cgImage: image, options: [:])
+        try handler.perform([request])
 
-                guard let observations = request.results as? [VNClassificationObservation] else {
-                    continuation.resume(returning: [])
-                    return
-                }
+        guard let observations = request.results else { return [] }
 
-                let results = observations
-                    .filter { $0.confidence > 0.3 }
-                    .prefix(20)
-                    .map { ClassificationResult(label: $0.identifier, confidence: Double($0.confidence)) }
-
-                continuation.resume(returning: Array(results))
-            }
-
-            let handler = VNImageRequestHandler(cgImage: image, options: [:])
-            do {
-                try handler.perform([request])
-            } catch {
-                continuation.resume(throwing: error)
-            }
-        }
+        return observations
+            .filter { $0.confidence > 0.3 }
+            .prefix(20)
+            .map { ClassificationResult(label: $0.identifier, confidence: Double($0.confidence)) }
     }
 
-    private func runFaceDetection(on image: CGImage) async throws -> [FaceResult] {
-        try await withCheckedThrowingContinuation { continuation in
-            let request = VNDetectFaceRectanglesRequest { request, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                    return
-                }
+    private func runFaceDetection(on image: CGImage) throws -> [FaceResult] {
+        let request = VNDetectFaceRectanglesRequest()
+        let handler = VNImageRequestHandler(cgImage: image, options: [:])
+        try handler.perform([request])
 
-                guard let observations = request.results as? [VNFaceObservation] else {
-                    continuation.resume(returning: [])
-                    return
-                }
+        guard let observations = request.results else { return [] }
 
-                let results = observations.map { obs in
-                    let bbox = obs.boundingBox
-                    return FaceResult(
-                        bboxX: bbox.origin.x,
-                        bboxY: bbox.origin.y,
-                        bboxW: bbox.width,
-                        bboxH: bbox.height,
-                        quality: nil
-                    )
-                }
-                continuation.resume(returning: results)
-            }
-
-            let handler = VNImageRequestHandler(cgImage: image, options: [:])
-            do {
-                try handler.perform([request])
-            } catch {
-                continuation.resume(throwing: error)
-            }
+        return observations.map { obs in
+            let bbox = obs.boundingBox
+            return FaceResult(
+                bboxX: bbox.origin.x,
+                bboxY: bbox.origin.y,
+                bboxW: bbox.width,
+                bboxH: bbox.height,
+                quality: nil
+            )
         }
     }
 
@@ -184,32 +140,14 @@ actor VisionService {
         )
         guard let cropped = image.cropping(to: cropRect) else { return nil }
 
-        return try await withCheckedThrowingContinuation { continuation in
-            let request = VNGenerateImageFeaturePrintRequest { request, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                    return
-                }
-                guard let obs = (request.results as? [VNFeaturePrintObservation])?.first else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                do {
-                    let data = try NSKeyedArchiver.archivedData(withRootObject: obs, requiringSecureCoding: true)
-                    continuation.resume(returning: data)
-                } catch {
-                    continuation.resume(throwing: error)
-                }
-            }
-            request.imageCropAndScaleOption = .centerCrop
+        let request = VNGenerateImageFeaturePrintRequest()
+        request.imageCropAndScaleOption = .centerCrop
 
-            let handler = VNImageRequestHandler(cgImage: cropped, options: [:])
-            do {
-                try handler.perform([request])
-            } catch {
-                continuation.resume(throwing: error)
-            }
-        }
+        let handler = VNImageRequestHandler(cgImage: cropped, options: [:])
+        try handler.perform([request])
+
+        guard let obs = request.results?.first else { return nil }
+        return try NSKeyedArchiver.archivedData(withRootObject: obs, requiringSecureCoding: true)
     }
 
     nonisolated static func decodeFeaturePrint(_ data: Data) -> VNFeaturePrintObservation? {

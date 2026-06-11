@@ -28,11 +28,17 @@ final class Database {
         try fileManager.createDirectory(at: AppConstants.cachesDir, withIntermediateDirectories: true)
 
         let dbURL = AppConstants.databaseURL
-        let pool = try DatabasePool(path: dbURL.path)
-
-        try pool.writeWithoutTransaction { db in
-            try applyPragmas(db)
+        // prepareDatabase corre en cada conexión del pool (writer y readers);
+        // estos PRAGMAs son por-conexión y no servirían aplicados solo al writer.
+        // WAL y foreign_keys ya los garantiza GRDB para DatabasePool.
+        var config = Configuration()
+        config.prepareDatabase { db in
+            try db.execute(sql: "PRAGMA synchronous = NORMAL")
+            try db.execute(sql: "PRAGMA cache_size = -64000")
+            try db.execute(sql: "PRAGMA mmap_size = 268435456")
+            try db.execute(sql: "PRAGMA temp_store = MEMORY")
         }
+        let pool = try DatabasePool(path: dbURL.path, configuration: config)
 
         var migrator = DatabaseMigrator()
         migrator.registerMigration("M001_InitialSchema") { db in
@@ -52,15 +58,7 @@ final class Database {
         }
 
         try migrator.migrate(pool)
+        try M002_VectorTables.ensureVectorTables(pool)
         self.dbPool = pool
-    }
-
-    private func applyPragmas(_ db: GRDB.Database) throws {
-        try db.execute(sql: "PRAGMA journal_mode = WAL")
-        try db.execute(sql: "PRAGMA synchronous = NORMAL")
-        try db.execute(sql: "PRAGMA foreign_keys = ON")
-        try db.execute(sql: "PRAGMA cache_size = -64000")
-        try db.execute(sql: "PRAGMA mmap_size = 268435456")
-        try db.execute(sql: "PRAGMA temp_store = MEMORY")
     }
 }

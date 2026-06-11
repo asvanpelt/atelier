@@ -31,7 +31,7 @@ struct Tag: Codable {
     }
 }
 
-extension Tag: FetchableRecord, PersistableRecord, TableRecord {
+extension Tag: FetchableRecord, MutablePersistableRecord, TableRecord {
     static let databaseTableName = "tags"
 
     mutating func didInsert(_ inserted: InsertionSuccess) {

@@ -66,6 +66,17 @@ struct PeopleManagerView: View {
             .padding(24)
             .frame(width: 360)
         }
+        .sheet(item: $clusterDetailItem) { item in
+            ClusterDetailView(
+                clusterId: item.id,
+                visionRepo: visionRepo,
+                assetRepo: assetRepo,
+                thumbnailService: thumbnailService,
+                persons: persons,
+                onClose: { clusterDetailItem = nil },
+                onChanged: { await reloadPersons() }
+            )
+        }
         .sheet(item: $photosSheetPerson) { person in
             PersonPhotosSheet(
                 person: person,
@@ -174,9 +185,7 @@ struct PeopleManagerView: View {
             VStack(spacing: 0) {
                 unassignedHeader
                 Divider()
-                facesGrid(emptyTitle: "No hay caras sin asignar",
-                          emptySymbol: "checkmark.seal",
-                          emptyDescription: "Todas las caras detectadas están asignadas a una persona.")
+                unassignedContent
             }
         } else if let person = selectedPerson {
             VStack(spacing: 0) {
@@ -621,8 +630,17 @@ struct PeopleManagerView: View {
         do {
             if id == Self.unassignedSentinel {
                 faces = try await visionRepo.unassignedFaces()
-                clusters = []
-                soloUnassigned = []
+                // Cargar los clusters detectados con una cara de muestra cada uno.
+                let summary = try await visionRepo.clusterSummary()
+                var loadedClusters: [(clusterId: Int64, count: Int, sample: FaceObservation)] = []
+                for entry in summary {
+                    if let sample = try await visionRepo.facesInCluster(entry.clusterId).first {
+                        loadedClusters.append((clusterId: entry.clusterId, count: entry.count, sample: sample))
+                    }
+                }
+                clusters = loadedClusters
+                // Caras sin embedding o que no encajan en ningún cluster.
+                soloUnassigned = faces.filter { $0.clusterId == nil }
                 representativeFace = nil
                 personAssets = []
             } else {
@@ -635,6 +653,8 @@ struct PeopleManagerView: View {
         } catch {
             Logger.ui.error("Error cargando caras: \(error)")
             faces = []
+            clusters = []
+            soloUnassigned = []
             representativeFace = nil
             personAssets = []
         }

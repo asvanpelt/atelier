@@ -34,9 +34,19 @@ final class LibraryRootRepository: @unchecked Sendable {
     func insert(_ root: LibraryRoot) async throws -> LibraryRoot {
         let pool = try db.pool
         return try await pool.write { db in
-            let root = root
+            var root = root
             try root.insert(db)
             return root
+        }
+    }
+
+    func updateBookmark(id: Int64, data: Data) async throws {
+        let pool = try db.pool
+        try await pool.write { db in
+            try db.execute(
+                sql: "UPDATE library_roots SET bookmark_data = ? WHERE id = ?",
+                arguments: [data, id]
+            )
         }
     }
 

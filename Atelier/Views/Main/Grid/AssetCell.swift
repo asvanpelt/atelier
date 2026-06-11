@@ -9,6 +9,7 @@ final class AssetCell: NSCollectionViewItem {
     private let selectionOverlay = NSView()
     private var trackingArea: NSTrackingArea?
     private var currentAsset: Asset?
+    private var thumbnailTask: Task<Void, Never>?
     private var mouseDownLocation: NSPoint?
     private static let dragThreshold: CGFloat = 6
 
@@ -80,6 +81,8 @@ final class AssetCell: NSCollectionViewItem {
 
     override func prepareForReuse() {
         super.prepareForReuse()
+        thumbnailTask?.cancel()
+        thumbnailTask = nil
         thumbnailView.image = nil
         videoBadge.isHidden = true
         selectionOverlay.isHidden = true
@@ -110,9 +113,13 @@ final class AssetCell: NSCollectionViewItem {
             .appendingPathComponent("\(asset.id ?? 0).jpg")
 
         let filePath = asset.filePath
-        Task { @MainActor [weak self] in
+        let assetId = asset.id
+        thumbnailTask?.cancel()
+        thumbnailTask = Task { @MainActor [weak self] in
             let image = await Self.loadImage(thumbPath: thumbPath, filePath: filePath)
-            self?.thumbnailView.image = image
+            // Evitar asignar la imagen si la celda fue reutilizada para otro asset.
+            guard let self, !Task.isCancelled, self.currentAsset?.id == assetId else { return }
+            self.thumbnailView.image = image
         }
     }
 

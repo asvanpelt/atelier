@@ -43,14 +43,25 @@ final class IndexingService: @unchecked Sendable {
     }
 
     private func _scanRoot(_ root: LibraryRoot) async {
-        guard root.exists else {
+        // Bajo sandbox, root.url (un path crudo) no otorga acceso tras
+        // relanzar la app: hay que resolver el bookmark security-scoped.
+        // Si la resolución falla (app sin sandbox), se usa el path tal cual.
+        var url = root.url
+        if let resolved = try? bookmarkManager.resolveBookmark(root.bookmarkData) {
+            url = resolved.url
+            if resolved.isStale,
+               let rootId = root.id,
+               let fresh = try? bookmarkManager.createBookmark(for: url) {
+                try? await rootRepo.updateBookmark(id: rootId, data: fresh)
+            }
+        }
+        let accessGranted = bookmarkManager.startAccessing(url)
+        defer { if accessGranted { bookmarkManager.stopAccessing(url) } }
+
+        guard FileManager.default.fileExists(atPath: url.path) else {
             Logger.indexing.warning("Root no accesible: \(root.path)")
             return
         }
-
-        let url = root.url
-        _ = bookmarkManager.startAccessing(url)
-        defer { bookmarkManager.stopAccessing(url) }
 
         let fsItems = await enumerateMediaFiles(in: url)
         let totalCount = fsItems.count
@@ -75,7 +86,10 @@ final class IndexingService: @unchecked Sendable {
             let currentSize = fileURL.fileSize
 
             if let existing {
-                if existing.modifiedAt != currentMod || existing.fileSize != currentSize {
+                // La fecha persistida pierde la precisión sub-milisegundo de
+                // APFS; una comparación exacta re-indexaba todo en cada escaneo.
+                let modChanged = abs(existing.modifiedAt.timeIntervalSince(currentMod)) > 0.001
+                if modChanged || existing.fileSize != currentSize {
                     do {
                         let asset = try await indexFile(url: fileURL, existing: existing)
                         onAssetIndexed?(asset)
@@ -123,6 +137,7 @@ final class IndexingService: @unchecked Sendable {
                 try await visionRepo.saveClassifications(records)
             }
 
+            try await visionRepo.deleteUnconfirmedFaces(assetId: id)
             if !faces.isEmpty {
                 let records = faces.map {
                     FaceObservation(
@@ -152,9 +167,16 @@ final class IndexingService: @unchecked Sendable {
                 guard let asset = try? await assetRepo.findByPath(path) else { continue }
 
                 if let match = try? await assetRepo.findByHash(asset.fileHash),
+                   let matchId = match.id,
+                   let assetId = asset.id,
                    match.id != asset.id,
                    fsPaths.contains(match.filePath) {
-                    Logger.indexing.info("Archivo movido: \(path)")
+                    do {
+                        try await assetRepo.resolveMove(of: assetId, to: match.filePath, duplicateId: matchId)
+                        Logger.indexing.info("Archivo movido: \(path) -> \(match.filePath)")
+                    } catch {
+                        Logger.indexing.error("Error resolviendo movimiento de \(path): \(error)")
+                    }
                 } else {
                     if let id = asset.id {
                         try? await assetRepo.markDeleted(id: id)
@@ -212,7 +234,7 @@ final class IndexingService: @unchecked Sendable {
                 asset.height = dims.height
             }
         } else if mediaType == .video {
-            let meta = extractVideoMetadata(url: url)
+            let meta = await extractVideoMetadata(url: url)
             asset.width = meta.width
             asset.height = meta.height
             asset.durationMs = meta.durationMs
@@ -261,21 +283,24 @@ final class IndexingService: @unchecked Sendable {
         return (w > 0 && h > 0) ? (w, h) : nil
     }
 
-    private func extractVideoMetadata(url: URL) -> (width: Int?, height: Int?, durationMs: Int?) {
-        let asset = AVAsset(url: url)
+    private func extractVideoMetadata(url: URL) async -> (width: Int?, height: Int?, durationMs: Int?) {
+        let asset = AVURLAsset(url: url)
         var width: Int?
         var height: Int?
         var durationMs: Int?
 
-        if let track = asset.tracks(withMediaType: .video).first {
-            let size = track.naturalSize.applying(track.preferredTransform)
+        if let track = try? await asset.loadTracks(withMediaType: .video).first,
+           let (naturalSize, preferredTransform) = try? await track.load(.naturalSize, .preferredTransform) {
+            let size = naturalSize.applying(preferredTransform)
             width = Int(abs(size.width))
             height = Int(abs(size.height))
         }
 
-        let duration = CMTimeGetSeconds(asset.duration)
-        if duration.isFinite && duration > 0 {
-            durationMs = Int(duration * 1000)
+        if let duration = try? await asset.load(.duration) {
+            let seconds = CMTimeGetSeconds(duration)
+            if seconds.isFinite && seconds > 0 {
+                durationMs = Int(seconds * 1000)
+            }
         }
 
         return (width, height, durationMs)
