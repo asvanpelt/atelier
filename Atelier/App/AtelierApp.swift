@@ -83,7 +83,9 @@ struct AtelierApp: App {
         )
         self.libraryService = libraryService
 
-        self.fileWatcher = FileWatcher(scanInterval: 30)
+        // Intervalo configurable desde Preferencias (se aplica al reiniciar).
+        let storedInterval = UserDefaults.standard.object(forKey: "scanIntervalSeconds") as? Int ?? 30
+        self.fileWatcher = FileWatcher(scanInterval: TimeInterval(storedInterval))
         self.volumeMonitor = VolumeMonitor()
     }
 
@@ -114,8 +116,8 @@ struct AtelierApp: App {
 
         .commands {
             CommandGroup(replacing: .appSettings) {
-                Button("Preferencias...") {
-                    NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+                SettingsLink {
+                    Text("Preferencias...")
                 }
                 .keyboardShortcut(",", modifiers: .command)
             }
@@ -126,8 +128,38 @@ struct AtelierApp: App {
                 profileStore: profileStore,
                 libraryRoots: libraryService.roots,
                 glassTheme: glassTheme,
-                onAddFolder: {}
+                onAddFolder: { addFolderFromPreferences() },
+                onRemoveRoot: { id in
+                    Task {
+                        do {
+                            try await libraryService.removeRoot(id: id)
+                        } catch {
+                            Logger.ui.error("Error eliminando root desde preferencias: \(error)")
+                        }
+                    }
+                }
             )
+        }
+    }
+
+    private func addFolderFromPreferences() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.message = "Seleccioná las carpetas que querés indexar en Atelier"
+        panel.prompt = "Agregar"
+
+        if panel.runModal() == .OK {
+            for url in panel.urls {
+                Task {
+                    do {
+                        _ = try await libraryService.addRoot(url: url)
+                    } catch {
+                        Logger.ui.error("Error agregando root desde preferencias: \(error)")
+                    }
+                }
+            }
         }
     }
 }

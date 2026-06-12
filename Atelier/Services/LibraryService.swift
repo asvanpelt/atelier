@@ -1,6 +1,10 @@
 import Foundation
+import Observation
 
+// @Observable para que las escenas (p. ej. Settings) reaccionen cuando
+// las roots terminan de cargarse de forma asíncrona.
 @MainActor
+@Observable
 final class LibraryService {
     private let rootRepo: LibraryRootRepository
     private let assetRepo: AssetRepository

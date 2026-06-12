@@ -1,6 +1,16 @@
 import SwiftUI
 import AppKit
 
+/// Selección del sidebar: evita los centinelas numéricos (-1, -2, offsets)
+/// que podían colisionar con ids reales de roots/tags/personas.
+enum SidebarItem: Hashable {
+    case all
+    case faces
+    case root(Int64)
+    case tag(Int64)
+    case person(Int64)
+}
+
 struct MainWindow: View {
     let profileStore: ProfileStore
     let libraryService: LibraryService
@@ -22,11 +32,15 @@ struct MainWindow: View {
     @State private var scanTotal = 0
     @State private var scanCurrent = 0
     @State private var selectedAsset: Asset?
-    @State private var showLightbox = false
-    @State private var lightboxIndex = 0
-    @State private var selectedRootId: Int64?
+    struct LightboxItem: Identifiable {
+        let index: Int
+        var id: Int { index }
+    }
+
+    @State private var lightboxItem: LightboxItem?
+    @State private var selectedItem: SidebarItem?
     @State private var searchText = ""
-    @State private var cellSize: CGFloat = 200
+    @AppStorage("gridCellSize") private var cellSize: Double = 200
     @State private var showInspector = false
     @State private var inspectedAsset: Asset?
     @State private var showWelcome = false
@@ -104,11 +118,14 @@ struct MainWindow: View {
                     }
                 }
             }
-            .sheet(isPresented: $showLightbox) {
+            // sheet(item:) en vez de sheet(isPresented:): con isPresented el
+            // contenido se evalúa con el estado inicial y el @State interno
+            // del lightbox quedaba congelado en el índice 0 la primera vez.
+            .sheet(item: $lightboxItem) { item in
                 LightboxView(
                     assets: gridVM.assets,
-                    selectedIndex: lightboxIndex,
-                    onClose: { showLightbox = false },
+                    selectedIndex: item.index,
+                    onClose: { lightboxItem = nil },
                     glassTint: glassTheme.tintColor
                 )
             }
@@ -303,7 +320,7 @@ struct MainWindow: View {
 
     @ViewBuilder
     private var sidebar: some View {
-        List(selection: $selectedRootId) {
+        List(selection: $selectedItem) {
             LogoImage(size: nil)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 8)
@@ -316,15 +333,15 @@ struct MainWindow: View {
             Section("Biblioteca") {
                 Label("Todos los archivos", systemImage: "photo.on.rectangle")
                     .badge(gridVM.totalCount)
-                    .tag(Int64(-1))
+                    .tag(SidebarItem.all)
                 Label("Administrar caras", systemImage: "person.2.crop.square.stack")
-                    .tag(Int64(-2))
+                    .tag(SidebarItem.faces)
             }
 
             Section("Carpetas") {
                 ForEach(libraryRoots, id: \.id) { root in
                     Label(root.label ?? root.url.lastPathComponent, systemImage: root.exists ? "folder" : "folder.badge.questionmark")
-                        .tag(root.id ?? Int64(0))
+                        .tag(SidebarItem.root(root.id ?? 0))
                         .contextMenu {
                             Button("Mostrar en Finder") {
                                 NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: root.path)
@@ -346,7 +363,7 @@ struct MainWindow: View {
             Section("Tags") {
                 ForEach(allTags, id: \.id) { tag in
                     Label(tag.displayName, systemImage: "tag")
-                        .tag((tag.id ?? 0) + 10000)
+                        .tag(SidebarItem.tag(tag.id ?? 0))
                         .contextMenu {
                             Button("Eliminar tag", role: .destructive) {
                                 Task {
@@ -376,7 +393,7 @@ struct MainWindow: View {
             Section("Personas") {
                 ForEach(allPersons, id: \.id) { person in
                     Label(person.name, systemImage: "person.crop.circle")
-                        .tag((person.id ?? 0) + 20000)
+                        .tag(SidebarItem.person(person.id ?? 0))
                         .contextMenu {
                             Button("Eliminar persona", role: .destructive) {
                                 Task {
@@ -394,13 +411,26 @@ struct MainWindow: View {
         }
         .listStyle(.sidebar)
         .frame(minWidth: 200)
-        .onChange(of: selectedRootId) { _, newValue in
+        .onChange(of: selectedItem) { _, newValue in
             Task {
-                if newValue == nil || newValue == -1 {
+                switch newValue {
+                case nil:
+                    // Deselección programática (filtros por origen/tag):
+                    // no pisar el filtro recién aplicado.
+                    break
+                case .all:
                     await gridVM.filterByRoot(nil)
-                } else if let rootId = newValue,
-                          let root = libraryRoots.first(where: { $0.id == rootId }) {
-                    await gridVM.filterByRoot(root.path)
+                case .faces:
+                    // El contenido cambia a PeopleManagerView; el grid no se toca.
+                    break
+                case .root(let rootId):
+                    if let root = libraryRoots.first(where: { $0.id == rootId }) {
+                        await gridVM.filterByRoot(root.path)
+                    }
+                case .tag(let tagId):
+                    await applyTagFilter(tagId)
+                case .person(let personId):
+                    await applyPersonFilter(personId)
                 }
             }
         }
@@ -451,7 +481,7 @@ struct MainWindow: View {
 
     @ViewBuilder
     private var content: some View {
-        if selectedRootId == -2 {
+        if selectedItem == .faces {
             PeopleManagerView(
                 personRepo: personRepo,
                 visionRepo: visionRepo,
@@ -467,7 +497,7 @@ struct MainWindow: View {
         } else {
             AssetGridView(
                 assets: $gridVM.assets,
-                cellSize: cellSize,
+                cellSize: CGFloat(cellSize),
                 isBlurred: thumbnailsBlurred,
                 onSelect: { asset in
                     guard thumbnailsBlurred else { return }
@@ -476,8 +506,7 @@ struct MainWindow: View {
                 },
                 onDoubleClick: { asset in
                     if let idx = gridVM.assets.firstIndex(where: { $0.id == asset.id }) {
-                        lightboxIndex = idx
-                        showLightbox = true
+                        lightboxItem = LightboxItem(index: idx)
                     }
                 }
             )
@@ -597,8 +626,8 @@ struct MainWindow: View {
         do {
             try await libraryService.removeRoot(id: id)
             libraryRoots.removeAll { $0.id == id }
-            if selectedRootId == id {
-                selectedRootId = Int64(-1)
+            if selectedItem == .root(id) {
+                selectedItem = .all
             }
             await gridVM.refresh()
         } catch {
@@ -673,7 +702,7 @@ struct MainWindow: View {
         do {
             let assets = try await assetRepo.findBySource(source, account: account)
             await gridVM.filterByAssetIds(assets.compactMap(\.id))
-            selectedRootId = nil
+            selectedItem = nil
         } catch {
             Logger.ui.error("Error filtrando por origen: \(error)")
         }
@@ -681,12 +710,29 @@ struct MainWindow: View {
 
     private func filterByTag(_ tag: Tag) async {
         guard let tagId = tag.id else { return }
+        if selectedItem == .tag(tagId) {
+            // Ya estaba seleccionado: onChange no dispara, refrescar a mano.
+            await applyTagFilter(tagId)
+        } else {
+            selectedItem = .tag(tagId)
+        }
+    }
+
+    private func applyTagFilter(_ tagId: Int64) async {
         do {
             let ids = try await tagRepo.assetsFor(tagId: tagId)
             await gridVM.filterByAssetIds(ids)
-            selectedRootId = nil
         } catch {
             Logger.ui.error("Error filtrando por tag: \(error)")
+        }
+    }
+
+    private func applyPersonFilter(_ personId: Int64) async {
+        do {
+            let ids = try await personRepo.assetIdsFor(personId: personId)
+            await gridVM.filterByAssetIds(ids)
+        } catch {
+            Logger.ui.error("Error filtrando por persona: \(error)")
         }
     }
 

@@ -7,7 +7,6 @@ struct PreferencesView: View {
     var onAddFolder: () -> Void
     var onRemoveRoot: ((Int64) -> Void)?
 
-    @AppStorage("thumbnailCacheLimitMB") private var cacheLimitMB: Int = 5000
     @AppStorage("scanIntervalSeconds") private var scanInterval: Int = 30
     @AppStorage("gridCellSize") private var defaultCellSize: Double = 200
 
@@ -140,14 +139,6 @@ struct PreferencesView: View {
     private var performanceTab: some View {
         Form {
             Section {
-                LabeledContent("Límite de caché de thumbnails") {
-                    HStack(spacing: 4) {
-                        TextField("", value: $cacheLimitMB, format: .number)
-                            .frame(width: 80)
-                        Text("MB")
-                    }
-                }
-
                 LabeledContent("Intervalo de escaneo automático") {
                     HStack(spacing: 4) {
                         TextField("", value: $scanInterval, format: .number)
@@ -155,6 +146,9 @@ struct PreferencesView: View {
                         Text("seg")
                     }
                 }
+                Text("Se aplica al reiniciar la app")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
