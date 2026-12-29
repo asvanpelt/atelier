@@ -10,13 +10,13 @@ La especificación completa (visión, stack, arquitectura, roadmap) vive en `doc
 
 | Fase | Estado | Notas |
 |---|---|---|
-| 0 · Setup | ✅ | SPM + GRDB, esquema versionado con 5 migraciones, logging por subsistema |
-| 1 · Esqueleto funcional | ✅ | Library roots con security-scoped bookmarks, FSEvents watcher, scan async, hashing SHA256, thumbnails (Quick Look + AVAsset), grid con `NSCollectionView` masonry, lightbox con navegación por teclado, monitor de volúmenes |
-| 2 · Apple Vision | ✅ mayormente | OCR, image classification, detección + embeddings de rostros y FeaturePrint corriendo sobre el pipeline. Búsqueda por OCR/clasificación pendiente de UI dedicada |
-| 3 · Tags y personas | 🟡 parcial | CRUD de tags y personas, sidebar con namespaces, matching de caras + clustering automático con sheet de revisión, asignación de personas. Falta drag-to-tag, autocomplete y smart collections |
+| 0 · Setup | ✅ | SPM + GRDB, esquema versionado con 8 migraciones y backup automático antes de migrar, logging por subsistema |
+| 1 · Esqueleto funcional | ✅ | Library roots con security-scoped bookmarks, watcher por sondeo, scan async, hashing SHA256, thumbnails (Quick Look + AVAsset), grid con `NSCollectionView` masonry, lightbox con navegación por teclado, monitor de volúmenes |
+| 2 · Apple Vision | ✅ | OCR, clasificación y detección de rostros. El buscador combina nombre, texto OCR, clasificación, tags y personas (las etiquetas de Vision están en inglés) |
+| 3 · Tags y personas | 🟡 parcial | CRUD de tags y personas, sidebar con namespaces, clustering de caras con AdaFace (CoreML) y sheet de revisión, asignación de personas. Falta drag-to-tag, autocomplete y smart collections |
 | 4 · CLIP / MLX | ❌ | Aún no integrado |
 | 5 · Pulido visual | 🟡 en marcha | `GlassTheme` con materiales translúcidos, perfiles, blur toggle, welcome onboarding, preferencias básicas |
-| 6.5 · Organize Engine v1 | 🟡 esquema y ventana iniciados | Migración `M003_OrganizeEngine`, `OrganizeService` y ventana dedicada. Falta cerrar plan/preview/rollback |
+| 6.5 · Organize Engine v1 | 🟡 esquema y ventana iniciados | Migración `M003_OrganizeEngine`, `OrganizeService` y ventana dedicada. Plan, preview y aplicación funcionan; falta deshacer una ejecución y las reglas guardadas |
 | · Extras fuera del roadmap original | ✅ | Multi-perfil (`ProfileStore`) y detección de origen por nombre de archivo (TikTok/IG/Twitter/etc.) con sidebar agrupado por plataforma y cuenta |
 
 ## Documentación
@@ -44,7 +44,7 @@ La especificación completa (visión, stack, arquitectura, roadmap) vive en `doc
 ```
 Atelier/
   App/                 # Entry point (AtelierApp.swift) y composición de servicios
-  Database/            # GRDB stack, migraciones (M001..M005), repositorios
+  Database/            # GRDB stack, migraciones (M001..M008), repositorios
   FileSystem/          # BookmarkManager, FileHasher, FileWatcher, VolumeMonitor
   Models/              # Asset, Tag, Person, FaceObservation, LibraryRoot, Profile, ...
   Services/            # IndexingService, VisionService, FaceClusteringService,
@@ -56,6 +56,7 @@ Atelier/
                        # Lightbox, Inspector, Onboarding, Preferences, Organize
   Resources/           # logo*.png, modelos
 Scripts/install-local.sh
+Tests/AtelierTests/
 docs/
 Package.swift
 ```
@@ -64,21 +65,27 @@ Package.swift
 
 - **Swift 6 + SwiftUI** sobre macOS 14+, con interop AppKit (`NSCollectionView` para el grid, `NSOpenPanel`, `NSVisualEffectView`)
 - **GRDB.swift** para SQLite, migraciones versionadas
-- **Apple Vision** (`VNRecognizeText`, `VNClassifyImage`, `VNDetectFaceRectangles`, `VNGenerateFaceCaptureQualityRequest`, `VNGenerateImageFeaturePrintRequest`) para todo el pipeline de ML actual
+- **Apple Vision** (`VNRecognizeText`, `VNClassifyImage`, `VNDetectFaceRectangles`) y **AdaFace IR-18** en CoreML para los embeddings de caras
 - **AVFoundation + Quick Look** para thumbnails de imagen y video
-- **FSEvents** vía `FileWatcher`, security-scoped bookmarks persistidos
+- **Sondeo periódico** vía `FileWatcher` (30 s; 5 min en red), security-scoped bookmarks persistidos
 
 Dependencias declaradas en `Package.swift`: sólo `GRDB.swift` por ahora. MLX Swift / sqlite-vec se sumarán al entrar a Fase 4.
 
 ## Build local
 
-El proyecto se construye con Swift Package Manager (no hay `.xcodeproj`).
+El proyecto se construye con Swift Package Manager (no hay `.xcodeproj`). Hace falta **Xcode completo**: Command Line Tools no incluye las macros de SwiftUI ni el compilador de CoreML.
+
+```
+sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+sudo xcodebuild -license accept
+```
 
 - **Desarrollo en Xcode**: abrir `Package.swift` directamente con Xcode (File → Open…) y darle Run.
 - **Build desde terminal**:
   ```
   swift build -c release
   ```
+- **Tests**: `swift test`
 - **Instalar como app del sistema** (Spotlight/Dock, firma ad-hoc):
   ```
   ./Scripts/install-local.sh

@@ -10,16 +10,18 @@ final class VisionRepository: @unchecked Sendable {
 
     // MARK: - Classifications
 
-    func saveClassifications(_ classifications: [VisionClassification]) async throws {
+    /// Reemplaza las clasificaciones del asset; una lista vacía las borra.
+    func saveClassifications(assetId: Int64, _ classifications: [VisionClassification]) async throws {
         let pool = try db.pool
         try await pool.write { db in
+            try db.execute(sql: "DELETE FROM vision_classifications WHERE asset_id = ?", arguments: [assetId])
             for item in classifications {
                 try db.execute(
                     sql: """
                         INSERT OR REPLACE INTO vision_classifications (asset_id, label, confidence)
                         VALUES (?, ?, ?)
                         """,
-                    arguments: [item.assetId, item.label, item.confidence]
+                    arguments: [assetId, item.label, item.confidence]
                 )
             }
         }
@@ -35,16 +37,6 @@ final class VisionRepository: @unchecked Sendable {
         }
     }
 
-    func assetsByClassification(label: String, minConfidence: Double = 0.5) async throws -> [Int64] {
-        let pool = try db.pool
-        return try await pool.read { db in
-            try Int64.fetchAll(db, sql:
-                "SELECT asset_id FROM vision_classifications WHERE label = ? AND confidence >= ? ORDER BY confidence DESC",
-                arguments: [label, minConfidence]
-            )
-        }
-    }
-
     // MARK: - OCR
 
     func saveOCR(assetId: Int64, text: String, language: String?) async throws {
@@ -54,6 +46,7 @@ final class VisionRepository: @unchecked Sendable {
                 sql: "DELETE FROM ocr_fts WHERE asset_id = ?",
                 arguments: [assetId]
             )
+            guard !text.isEmpty else { return }
             try db.execute(
                 sql: "INSERT INTO ocr_fts (asset_id, text, language) VALUES (?, ?, ?)",
                 arguments: [assetId, text, language ?? ""]
@@ -71,43 +64,36 @@ final class VisionRepository: @unchecked Sendable {
         }
     }
 
-    func searchOCR(query: String) async throws -> [Int64] {
-        // FTS5 interpreta comillas, operadores y prefijos en la cadena MATCH;
-        // se cita cada token para que la entrada del usuario sea literal.
-        let pattern = query
-            .split(whereSeparator: { $0.isWhitespace })
-            .map { "\"" + $0.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
-            .joined(separator: " ")
-        guard !pattern.isEmpty else { return [] }
-        let pool = try db.pool
-        return try await pool.read { db in
-            try Int64.fetchAll(db, sql:
-                "SELECT asset_id FROM ocr_fts WHERE text MATCH ?",
-                arguments: [pattern]
-            )
-        }
-    }
-
     // MARK: - Face Observations
 
-    // Elimina las detecciones automáticas previas antes de re-analizar un
-    // asset; sin esto cada pasada de Vision duplicaba las caras. Se conservan
-    // las confirmadas o ya asignadas a una persona.
-    func deleteUnconfirmedFaces(assetId: Int64) async throws {
+    /// Concilia una nueva detección con las caras guardadas del asset. Las que
+    /// siguen en el mismo lugar se conservan (con su persona, rechazos y
+    /// embedding); se agregan las nuevas y se borran las sin asignar que ya no
+    /// aparecen. Insertar todo de nuevo duplicaba las caras ya asignadas.
+    func reconcileFaces(assetId: Int64, detected: [FaceObservation], contentChanged: Bool) async throws {
         let pool = try db.pool
         try await pool.write { db in
-            try db.execute(
-                sql: "DELETE FROM face_observations WHERE asset_id = ? AND is_confirmed = 0 AND person_id IS NULL",
-                arguments: [assetId]
-            )
-        }
-    }
+            var remaining = try FaceObservation
+                .filter(FaceObservation.Columns.assetId == assetId)
+                .fetchAll(db)
+                .sorted { ($0.personId != nil ? 0 : 1) < ($1.personId != nil ? 0 : 1) }
 
-    func saveFaceObservations(_ faces: [FaceObservation]) async throws {
-        let pool = try db.pool
-        try await pool.write { db in
-            for var face in faces {
-                try face.insert(db)
+            for var face in detected {
+                if let index = remaining.firstIndex(where: { $0.overlap(with: face) > 0.5 }) {
+                    let kept = remaining.remove(at: index)
+                    if contentChanged {
+                        try db.execute(
+                            sql: "UPDATE face_observations SET embedding = NULL, cluster_id = NULL WHERE id = ?",
+                            arguments: [kept.id]
+                        )
+                    }
+                } else {
+                    try face.insert(db)
+                }
+            }
+
+            for stale in remaining where stale.personId == nil {
+                try db.execute(sql: "DELETE FROM face_observations WHERE id = ?", arguments: [stale.id])
             }
         }
     }
@@ -161,12 +147,22 @@ final class VisionRepository: @unchecked Sendable {
                 sql: "UPDATE face_observations SET person_id = ?, is_confirmed = 1, cluster_id = NULL WHERE id = ?",
                 arguments: [personId, id]
             )
+            try db.execute(
+                sql: "DELETE FROM face_rejections WHERE face_observation_id = ? AND person_id = ?",
+                arguments: [id, personId]
+            )
         }
     }
 
+    /// Desasigna la cara y recuerda el descarte para que la autoasignación no
+    /// la devuelva a la misma persona.
     func rejectFace(id: Int64) async throws {
         let pool = try db.pool
         try await pool.write { db in
+            try db.execute(sql: """
+                INSERT OR IGNORE INTO face_rejections (face_observation_id, person_id)
+                SELECT id, person_id FROM face_observations WHERE id = ? AND person_id IS NOT NULL
+                """, arguments: [id])
             try db.execute(
                 sql: "UPDATE face_observations SET person_id = NULL, is_confirmed = 0 WHERE id = ?",
                 arguments: [id]
@@ -174,17 +170,34 @@ final class VisionRepository: @unchecked Sendable {
         }
     }
 
-    func unassignedFaces(limit: Int = 500) async throws -> [FaceObservation] {
+    func rejectedPersons() async throws -> [Int64: Set<Int64>] {
+        let pool = try db.pool
+        return try await pool.read { db in
+            var result: [Int64: Set<Int64>] = [:]
+            for row in try Row.fetchAll(db, sql: "SELECT face_observation_id, person_id FROM face_rejections") {
+                result[row["face_observation_id"], default: []].insert(row["person_id"])
+            }
+            return result
+        }
+    }
+
+    // Las caras de archivos eliminados se conservan por si el archivo vuelve,
+    // pero no se muestran ni se procesan.
+    private static let liveAsset = "asset_id IN (SELECT id FROM assets WHERE deleted_at IS NULL)"
+
+    private static let currentEmbedding = """
+        length(embedding) = \(512 * MemoryLayout<Float>.size) \
+        AND embedding_version = \(FaceObservation.currentEmbeddingVersion)
+        """
+
+    /// Caras sin persona ni cluster.
+    func unclusteredFaces(limit: Int = 500) async throws -> [FaceObservation] {
         let pool = try db.pool
         return try await pool.read { db in
             try FaceObservation.fetchAll(db, sql: """
                 SELECT * FROM face_observations
-                WHERE person_id IS NULL AND id IN (
-                    SELECT MIN(id) FROM face_observations
-                    WHERE person_id IS NULL
-                    GROUP BY asset_id
-                )
-                ORDER BY asset_id DESC
+                WHERE person_id IS NULL AND cluster_id IS NULL AND \(Self.liveAsset)
+                ORDER BY asset_id DESC, id
                 LIMIT ?
                 """, arguments: [limit])
         }
@@ -194,7 +207,7 @@ final class VisionRepository: @unchecked Sendable {
         let pool = try db.pool
         return try await pool.read { db in
             try Int.fetchOne(db, sql:
-                "SELECT COUNT(*) FROM face_observations WHERE person_id IS NULL"
+                "SELECT COUNT(*) FROM face_observations WHERE person_id IS NULL AND \(Self.liveAsset)"
             ) ?? 0
         }
     }
@@ -205,6 +218,7 @@ final class VisionRepository: @unchecked Sendable {
             try FaceObservation
                 .filter(FaceObservation.Columns.personId == personId)
                 .filter(FaceObservation.Columns.isConfirmed == true)
+                .filter(sql: Self.liveAsset)
                 .fetchAll(db)
         }
     }
@@ -217,6 +231,10 @@ final class VisionRepository: @unchecked Sendable {
                 sql: "UPDATE face_observations SET person_id = ? WHERE person_id = ?",
                 arguments: [targetId, sourceId]
             )
+            try db.execute(sql: """
+                INSERT OR IGNORE INTO face_rejections (face_observation_id, person_id)
+                SELECT face_observation_id, ? FROM face_rejections WHERE person_id = ?
+                """, arguments: [targetId, sourceId])
             try db.execute(sql: "DELETE FROM persons WHERE id = ?", arguments: [sourceId])
         }
     }
@@ -225,8 +243,8 @@ final class VisionRepository: @unchecked Sendable {
         let pool = try db.pool
         try await pool.write { db in
             try db.execute(
-                sql: "UPDATE face_observations SET embedding = ? WHERE id = ?",
-                arguments: [data, id]
+                sql: "UPDATE face_observations SET embedding = ?, embedding_version = ? WHERE id = ?",
+                arguments: [data, FaceObservation.currentEmbeddingVersion, id]
             )
         }
     }
@@ -248,36 +266,32 @@ final class VisionRepository: @unchecked Sendable {
                 SELECT * FROM face_observations
                 WHERE person_id IS NULL
                   AND is_confirmed = 0
-                  AND embedding IS NOT NULL
-                  AND length(embedding) = ?
+                  AND \(Self.liveAsset)
+                  AND \(Self.currentEmbedding)
                   AND id IN (
                     SELECT MIN(id)
                     FROM face_observations
                     WHERE person_id IS NULL
                       AND is_confirmed = 0
-                      AND embedding IS NOT NULL
-                      AND length(embedding) = ?
+                      AND \(Self.currentEmbedding)
                     GROUP BY asset_id,
                              ROUND(bbox_x, 6),
                              ROUND(bbox_y, 6),
                              ROUND(bbox_w, 6),
                              ROUND(bbox_h, 6)
                   )
-                """, arguments: [
-                    512 * MemoryLayout<Float>.size,
-                    512 * MemoryLayout<Float>.size,
-                ])
+                """)
         }
     }
 
-    func facesNeedingEmbedding(limit: Int = 5000) async throws -> [FaceObservation] {
+    func facesNeedingEmbedding() async throws -> [FaceObservation] {
         let pool = try db.pool
         return try await pool.read { db in
             try FaceObservation.fetchAll(db, sql: """
                 SELECT * FROM face_observations
-                WHERE embedding IS NULL OR length(embedding) != ?
-                LIMIT ?
-                """, arguments: [512 * MemoryLayout<Float>.size, limit])
+                WHERE (\(Self.currentEmbedding)) IS NOT 1 AND \(Self.liveAsset)
+                ORDER BY asset_id, id
+                """)
         }
     }
 
@@ -288,32 +302,52 @@ final class VisionRepository: @unchecked Sendable {
                 SELECT * FROM face_observations
                 WHERE person_id IS NOT NULL
                   AND is_confirmed = 1
-                  AND embedding IS NOT NULL
-                  AND length(embedding) = ?
-                """, arguments: [512 * MemoryLayout<Float>.size])
+                  AND \(Self.currentEmbedding)
+                """)
         }
     }
 
-    func nextClusterId() async throws -> Int64 {
+    /// Sustituye todos los clusters en una sola transacción. Una cara asignada
+    /// a mano mientras se calculaba conserva su persona.
+    func applyClustering(persons: [Int64: Int64], clusters: [Int64: Int64]) async throws {
         let pool = try db.pool
-        return try await pool.read { db in
-            (try Int64.fetchOne(db, sql: "SELECT COALESCE(MAX(cluster_id), 0) FROM face_observations") ?? 0) + 1
+        try await pool.write { db in
+            try db.execute(sql: "UPDATE face_observations SET cluster_id = NULL WHERE cluster_id IS NOT NULL")
+            for (faceId, personId) in persons {
+                try db.execute(sql: """
+                    UPDATE face_observations SET person_id = ?, is_confirmed = 1
+                    WHERE id = ? AND person_id IS NULL AND EXISTS (SELECT 1 FROM persons WHERE id = ?)
+                    """, arguments: [personId, faceId, personId])
+            }
+            for (faceId, clusterId) in clusters {
+                try db.execute(
+                    sql: "UPDATE face_observations SET cluster_id = ? WHERE id = ? AND person_id IS NULL",
+                    arguments: [clusterId, faceId]
+                )
+            }
         }
     }
 
-    func clusterSummary() async throws -> [(clusterId: Int64, count: Int, sampleFaceId: Int64)] {
+    /// Cada cluster con su cantidad de caras y una de muestra, de mayor a menor.
+    func clusterSummary() async throws -> [(clusterId: Int64, count: Int, sample: FaceObservation)] {
         let pool = try db.pool
         return try await pool.read { db in
-            try Row.fetchAll(db, sql: """
-                SELECT cluster_id, COUNT(*) AS c, MIN(id) AS sample
-                FROM face_observations
-                WHERE person_id IS NULL
-                  AND is_confirmed = 0
-                  AND cluster_id IS NOT NULL
-                GROUP BY cluster_id
-                ORDER BY c DESC
-                """).map { row in
-                (row["cluster_id"] as Int64, row["c"] as Int, row["sample"] as Int64)
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT f.*, g.c AS cluster_count
+                FROM face_observations f
+                JOIN (
+                    SELECT cluster_id, COUNT(*) AS c, MIN(id) AS sample
+                    FROM face_observations
+                    WHERE person_id IS NULL
+                      AND is_confirmed = 0
+                      AND cluster_id IS NOT NULL
+                      AND \(Self.liveAsset)
+                    GROUP BY cluster_id
+                ) g ON g.sample = f.id
+                ORDER BY g.c DESC, g.cluster_id
+                """)
+            return try rows.map { row in
+                (row["cluster_id"] as Int64, row["cluster_count"] as Int, try FaceObservation(row: row))
             }
         }
     }
@@ -326,6 +360,7 @@ final class VisionRepository: @unchecked Sendable {
                 WHERE cluster_id = ?
                   AND person_id IS NULL
                   AND is_confirmed = 0
+                  AND \(Self.liveAsset)
                 ORDER BY asset_id DESC, id ASC
                 """, arguments: [clusterId])
         }
@@ -341,30 +376,23 @@ final class VisionRepository: @unchecked Sendable {
         }
     }
 
-    func resetClusters() async throws {
-        let pool = try db.pool
-        try await pool.write { db in
-            try db.execute(sql: "UPDATE face_observations SET cluster_id = NULL WHERE person_id IS NULL")
-        }
-    }
-
-    func reassignFace(id: Int64, toPersonId: Int64) async throws {
-        let pool = try db.pool
-        try await pool.write { db in
-            try db.execute(
-                sql: "UPDATE face_observations SET person_id = ?, is_confirmed = 1, cluster_id = NULL WHERE id = ?",
-                arguments: [toPersonId, id]
-            )
-        }
-    }
-
     func faceCountFor(personId: Int64) async throws -> Int {
         let pool = try db.pool
         return try await pool.read { db in
             try Int.fetchOne(db, sql:
-                "SELECT COUNT(*) FROM face_observations WHERE person_id = ? AND is_confirmed = 1",
+                "SELECT COUNT(*) FROM face_observations WHERE person_id = ? AND is_confirmed = 1 AND \(Self.liveAsset)",
                 arguments: [personId]
             ) ?? 0
+        }
+    }
+
+    func faceCountFor(clusterId: Int64) async throws -> Int {
+        let pool = try db.pool
+        return try await pool.read { db in
+            try Int.fetchOne(db, sql: """
+                SELECT COUNT(*) FROM face_observations
+                WHERE cluster_id = ? AND person_id IS NULL AND is_confirmed = 0 AND \(Self.liveAsset)
+                """, arguments: [clusterId]) ?? 0
         }
     }
 }

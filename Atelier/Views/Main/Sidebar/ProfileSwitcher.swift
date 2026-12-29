@@ -120,9 +120,11 @@ struct ProfileSwitcher: View {
             presenting: deleteTarget
         ) { target in
             Button("Eliminar", role: .destructive) {
+                // delete() ya cambia el perfil activo: hay que mirarlo antes.
+                let wasActive = target.id == store.activeProfileID
                 do {
                     try store.delete(target.id)
-                    if target.id == store.activeProfileID {
+                    if wasActive {
                         relaunchApp()
                     }
                 } catch {

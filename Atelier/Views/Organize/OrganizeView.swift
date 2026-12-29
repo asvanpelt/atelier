@@ -3,6 +3,7 @@ import AppKit
 
 struct OrganizeView: View {
     let organizeService: OrganizeService
+    let libraryService: LibraryService
 
     @State private var template: OrganizeTemplate = .sourceAccountYear
     @State private var filter = OrganizeFilter()
@@ -12,6 +13,7 @@ struct OrganizeView: View {
     @State private var isApplying = false
     @State private var lastSummary: OrganizeRunSummary?
     @State private var errorMessage: String?
+    @State private var showApplyConfirm = false
 
     var body: some View {
         HSplitView {
@@ -22,6 +24,19 @@ struct OrganizeView: View {
         }
         .frame(minWidth: 1000, idealWidth: 1180, minHeight: 600, idealHeight: 720)
         .navigationTitle("Organizar biblioteca")
+        .onChange(of: filter) { _, _ in plan = [] }
+        .confirmationDialog(
+            "¿Mover \(selectedCount) archivo\(selectedCount == 1 ? "" : "s")?",
+            isPresented: $showApplyConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Mover") { Task { await apply() } }
+            Button("Cancelar", role: .cancel) {}
+        } message: {
+            Text(destinationIsOutsideLibrary
+                ? "Los archivos se moverán en el disco. La carpeta destino se agregará a la biblioteca."
+                : "Los archivos se moverán en el disco.")
+        }
     }
 
     // MARK: - Control panel
@@ -69,6 +84,11 @@ struct OrganizeView: View {
                                 .frame(maxWidth: .infinity)
                         }
                         .controlSize(.large)
+                        if destinationIsOutsideLibrary {
+                            Label("Está fuera de la biblioteca: se agregará como carpeta indexada al aplicar.", systemImage: "info.circle")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
 
@@ -85,7 +105,7 @@ struct OrganizeView: View {
                         .disabled(destinationRoot == nil || isBuilding || isApplying)
 
                         Button {
-                            Task { await apply() }
+                            showApplyConfirm = true
                         } label: {
                             Label("Aplicar (\(selectedCount))", systemImage: "play.fill")
                                 .frame(maxWidth: .infinity)
@@ -286,6 +306,13 @@ struct OrganizeView: View {
     private var selectedCount: Int { plan.filter(\.selected).count }
     private var conflictCount: Int { plan.filter(\.conflict).count }
 
+    private var destinationIsOutsideLibrary: Bool {
+        guard let destination = destinationRoot else { return false }
+        return !libraryService.roots.contains {
+            destination.standardized.path == $0.path || destination.isDescendant(of: $0.url)
+        }
+    }
+
     private func setAll(_ value: Bool) {
         for i in plan.indices where !plan[i].conflict {
             plan[i].selected = value
@@ -319,9 +346,21 @@ struct OrganizeView: View {
 
     private func apply() async {
         isApplying = true
+        errorMessage = nil
         defer { isApplying = false }
+        // Fuera de la biblioteca, el siguiente escaneo daría los archivos por
+        // eliminados.
+        if destinationIsOutsideLibrary, let destination = destinationRoot {
+            do {
+                _ = try await libraryService.addRoot(url: destination)
+            } catch {
+                errorMessage = "No se pudo agregar el destino a la biblioteca: \(error.localizedDescription)"
+                return
+            }
+        }
         let summary = await organizeService.apply(plan, template: template)
         lastSummary = summary
         plan = []
+        libraryService.notifyContentChanged()
     }
 }

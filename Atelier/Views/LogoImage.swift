@@ -3,11 +3,16 @@ import SwiftUI
 struct LogoImage: View {
     var size: CGFloat?
 
+    private static let image: NSImage? = AppResources.bundle
+        .url(forResource: "logo_trans", withExtension: "png")
+        .flatMap { NSImage(contentsOf: $0) }
+
     var body: some View {
-        if let url = Bundle.module.url(forResource: "logo_trans", withExtension: "png"),
-           let image = NSImage(contentsOf: url) {
+        if let image = Self.image {
             Image(nsImage: image)
                 .resizable()
+                // El PNG se reduce varias veces; sin esto los bordes salen picados.
+                .interpolation(.high)
                 .aspectRatio(contentMode: .fit)
                 .frame(width: size, height: size)
                 .accessibilityLabel("Atelier logo")

@@ -5,6 +5,7 @@ struct AssetGridView: NSViewRepresentable {
     @Binding var assets: [Asset]
     var cellSize: CGFloat
     var isBlurred: Bool
+    var reloadToken: Int
     var onSelect: ((Asset) -> Void)?
     var onShowInfo: ((Asset) -> Void)?
     var onDoubleClick: ((Asset) -> Void)?
@@ -17,6 +18,9 @@ struct AssetGridView: NSViewRepresentable {
         scrollView.drawsBackground = false
 
         let layout = createLayout(size: cellSize)
+        // El coordinator nace con estos assets, así que updateNSView no los
+        // detecta como cambio y el layout quedaba sin proporciones.
+        layout.items = assets
 
         let collectionView = NSCollectionView()
         collectionView.collectionViewLayout = layout
@@ -36,10 +40,15 @@ struct AssetGridView: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSScrollView, context: Context) {
         let coordinator = context.coordinator
-        let assetsChanged = coordinator.assets.map(\.id) != assets.map(\.id)
+        let assetsChanged = coordinator.reloadToken != reloadToken
+            || coordinator.assets.map(\.id) != assets.map(\.id)
         let blurChanged = coordinator.isBlurred != isBlurred
 
+        // reloadData descarta la selección; se restaura por id.
+        let selectedIDs = assetsChanged ? coordinator.selectedAssetIDs : []
+
         coordinator.assets = assets
+        coordinator.reloadToken = reloadToken
         coordinator.onSelect = onSelect
         coordinator.onShowInfo = onShowInfo
         coordinator.onDoubleClick = onDoubleClick
@@ -58,6 +67,7 @@ struct AssetGridView: NSViewRepresentable {
 
         if assetsChanged {
             coordinator.collectionView?.reloadData()
+            coordinator.restoreSelection(selectedIDs)
         } else if blurChanged, let cv = coordinator.collectionView {
             for item in cv.visibleItems() {
                 if let cell = item as? AssetCell {
@@ -69,7 +79,7 @@ struct AssetGridView: NSViewRepresentable {
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(assets: assets, onSelect: onSelect, onShowInfo: onShowInfo, onDoubleClick: onDoubleClick, isBlurred: isBlurred, cellSize: cellSize)
+        Coordinator(assets: assets, onSelect: onSelect, onShowInfo: onShowInfo, onDoubleClick: onDoubleClick, isBlurred: isBlurred, cellSize: cellSize, reloadToken: reloadToken)
     }
 
     private func createLayout(size: CGFloat) -> MasonryCollectionViewLayout {
@@ -87,15 +97,30 @@ struct AssetGridView: NSViewRepresentable {
         var onDoubleClick: ((Asset) -> Void)?
         var isBlurred: Bool
         var currentCellSize: CGFloat
+        var reloadToken: Int
         weak var collectionView: NSCollectionView?
 
-        init(assets: [Asset], onSelect: ((Asset) -> Void)?, onShowInfo: ((Asset) -> Void)?, onDoubleClick: ((Asset) -> Void)?, isBlurred: Bool, cellSize: CGFloat) {
+        init(assets: [Asset], onSelect: ((Asset) -> Void)?, onShowInfo: ((Asset) -> Void)?, onDoubleClick: ((Asset) -> Void)?, isBlurred: Bool, cellSize: CGFloat, reloadToken: Int) {
             self.assets = assets
             self.onSelect = onSelect
             self.onShowInfo = onShowInfo
             self.onDoubleClick = onDoubleClick
             self.isBlurred = isBlurred
             self.currentCellSize = cellSize
+            self.reloadToken = reloadToken
+        }
+
+        @MainActor var selectedAssetIDs: Set<Int64> {
+            let paths = collectionView?.selectionIndexPaths ?? []
+            return Set(paths.compactMap { $0.item < assets.count ? assets[$0.item].id : nil })
+        }
+
+        @MainActor func restoreSelection(_ ids: Set<Int64>) {
+            guard !ids.isEmpty else { return }
+            let paths = assets.indices
+                .filter { assets[$0].id.map(ids.contains) ?? false }
+                .map { IndexPath(item: $0, section: 0) }
+            collectionView?.selectionIndexPaths = Set(paths)
         }
 
         func collectionView(_ collectionView: NSCollectionView, numberOfItemsInSection section: Int) -> Int {

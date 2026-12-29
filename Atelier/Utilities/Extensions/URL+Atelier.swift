@@ -43,6 +43,25 @@ extension URL {
         return .unknown
     }
 
+    var isIndexableMedia: Bool {
+        !lastPathComponent.hasPrefix("._") && (isImage || isVideo)
+    }
+
+    /// Ruta real, sin enlaces simbólicos: es la que devuelve el enumerador para
+    /// los archivos de dentro. (resolvingSymlinksInPath omite "/private".)
+    var canonicalPath: String {
+        guard let resolved = realpath(path, nil) else { return standardized.path }
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
+
+    /// False si la ruta está en un disco externo o de red que no está montado.
+    var isVolumeMounted: Bool {
+        let parts = pathComponents
+        guard parts.count > 2, parts[1] == "Volumes" else { return true }
+        return FileManager.default.fileExists(atPath: "/Volumes/" + parts[2])
+    }
+
     var exists: Bool {
         FileManager.default.fileExists(atPath: path)
     }

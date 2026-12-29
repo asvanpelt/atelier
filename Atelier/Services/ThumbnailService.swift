@@ -11,8 +11,8 @@ actor ThumbnailService {
 
     private let sizes = [ThumbnailService.previewSize, ThumbnailService.gridSize]
 
-    init() {
-        self.cacheDir = AppConstants.thumbnailsDir
+    init(cacheDir: URL = AppConstants.thumbnailsDir) {
+        self.cacheDir = cacheDir
         Self.removeObsoleteThumbnailDirectories(in: cacheDir, keeping: Set(sizes.map(String.init)))
         for size in sizes {
             try? FileManager.default.createDirectory(

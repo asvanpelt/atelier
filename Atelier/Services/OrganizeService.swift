@@ -96,8 +96,8 @@ actor OrganizeService {
             let dstPath = dst.path
             if asset.filePath == dstPath { continue }
 
-            let conflict = fm.fileExists(atPath: dstPath) || plannedDestinations.contains(dstPath)
-            plannedDestinations.insert(dstPath)
+            let conflict = fm.fileExists(atPath: dstPath) || plannedDestinations.contains(dstPath.lowercased())
+            plannedDestinations.insert(dstPath.lowercased())
 
             plan.append(OrganizePlanItem(
                 asset: asset,
@@ -155,7 +155,11 @@ actor OrganizeService {
 
     private func sanitize(_ name: String) -> String {
         let invalid = CharacterSet(charactersIn: "/\\:*?\"<>|")
-        return name.components(separatedBy: invalid).joined(separator: "_")
+        let clean = name.components(separatedBy: invalid).joined(separator: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        // El escaneo ignora carpetas ocultas: lo movido ahí desaparecería.
+        if clean.isEmpty { return "_" }
+        return clean.hasPrefix(".") ? "_" + clean.dropFirst() : clean
     }
 
     // MARK: - Apply

@@ -15,6 +15,15 @@ struct FaceObservation: Codable {
     var isReference: Bool
     var embedding: Data?
     var clusterId: Int64?
+    var embeddingVersion = currentEmbeddingVersion
+
+    /// Subirla cuando cambie el modelo o la preparación de la cara: los
+    /// embeddings de otra versión se ignoran y se recalculan.
+    static let currentEmbeddingVersion = 2
+
+    var hasCurrentEmbedding: Bool {
+        embeddingVersion == Self.currentEmbeddingVersion && VisionService.isFaceEmbeddingData(embedding)
+    }
 
     enum Columns {
         static let id = Column(CodingKeys.id)
@@ -41,6 +50,7 @@ struct FaceObservation: Codable {
         case isReference = "is_reference"
         case embedding
         case clusterId = "cluster_id"
+        case embeddingVersion = "embedding_version"
     }
 }
 
@@ -49,5 +59,18 @@ extension FaceObservation: FetchableRecord, MutablePersistableRecord, TableRecor
 
     mutating func didInsert(_ inserted: InsertionSuccess) {
         id = inserted.rowID
+    }
+}
+
+extension FaceObservation {
+    /// Intersección sobre unión de los dos recuadros (0...1).
+    func overlap(with other: FaceObservation) -> Double {
+        let a = CGRect(x: bboxX, y: bboxY, width: bboxW, height: bboxH)
+        let b = CGRect(x: other.bboxX, y: other.bboxY, width: other.bboxW, height: other.bboxH)
+        let shared = a.intersection(b)
+        guard !shared.isNull else { return 0 }
+        let sharedArea = shared.width * shared.height
+        let union = a.width * a.height + b.width * b.height - sharedArea
+        return union > 0 ? sharedArea / union : 0
     }
 }

@@ -9,7 +9,7 @@ struct PreferencesView: View {
 
     @AppStorage("scanIntervalSeconds") private var scanInterval: Int = 30
     @AppStorage("gridCellSize") private var defaultCellSize: Double = 200
-    @AppStorage("faceClusterThreshold") private var faceClusterThreshold: Double = Double(FaceClusteringService.defaultClusterThreshold)
+    @AppStorage(FaceClusteringService.clusterThresholdKey) private var faceClusterThreshold: Double = Double(FaceClusteringService.defaultClusterThreshold)
 
     @State private var previewColor: Color = .blue
 
@@ -260,7 +260,7 @@ struct PreferencesView: View {
                         Text("Estricto")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Slider(value: $faceClusterThreshold, in: 0.35...0.65, step: 0.01)
+                        Slider(value: $faceClusterThreshold, in: 0.55...0.85, step: 0.01)
                             .frame(width: 160)
                         Text("Laxo")
                             .font(.caption)

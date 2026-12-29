@@ -13,6 +13,9 @@ final class IndexingService: @unchecked Sendable {
     private let visionRepo: VisionRepository
     private let clusteringService: FaceClusteringService
 
+    private let scanLock = NSLock()
+    private var scanningPaths = Set<String>()
+
     var onProgress: ((_ current: Int, _ total: Int) -> Void)?
     var onAssetIndexed: ((Asset) -> Void)?
 
@@ -36,41 +39,84 @@ final class IndexingService: @unchecked Sendable {
         self.clusteringService = clusteringService
     }
 
-    func scanRoot(_ root: LibraryRoot) async {
-        await Task.detached(priority: .userInitiated) { [weak self] in
-            guard let self else { return }
-            await self._scanRoot(root)
+    /// Devuelve false si ese root ya se estaba escaneando.
+    @discardableResult
+    func scanRoot(_ root: LibraryRoot) async -> Bool {
+        let started = scanLock.withLock { scanningPaths.insert(root.path).inserted }
+        guard started else {
+            Logger.indexing.info("Escaneo ya en curso: \(root.path)")
+            return false
+        }
+        await Task.detached(priority: .userInitiated) { [self] in
+            await _scanRoot(root)
         }.value
+        scanLock.withLock { _ = scanningPaths.remove(root.path) }
+        return true
     }
 
-    private func _scanRoot(_ root: LibraryRoot) async {
+    private func _scanRoot(_ initialRoot: LibraryRoot) async {
         // Bajo sandbox, root.url (un path crudo) no otorga acceso tras
         // relanzar la app: hay que resolver el bookmark security-scoped.
         // Si la resolución falla (app sin sandbox), se usa el path tal cual.
-        var url = root.url
-        if let resolved = try? bookmarkManager.resolveBookmark(root.bookmarkData) {
-            url = resolved.url
-            if resolved.isStale,
-               let rootId = root.id,
-               let fresh = try? bookmarkManager.createBookmark(for: url) {
+        var root = initialRoot
+        let resolved = try? bookmarkManager.resolveBookmark(root.bookmarkData)
+        if let resolved, let rootId = root.id {
+            if resolved.isStale, let fresh = try? bookmarkManager.createBookmark(for: resolved.url) {
                 try? await rootRepo.updateBookmark(id: rootId, data: fresh)
             }
         }
-        let accessGranted = bookmarkManager.startAccessing(url)
-        defer { if accessGranted { bookmarkManager.stopAccessing(url) } }
+        let accessGranted = resolved.map { bookmarkManager.startAccessing($0.url) } ?? false
+        defer { if accessGranted, let resolved { bookmarkManager.stopAccessing(resolved.url) } }
 
-        guard FileManager.default.fileExists(atPath: url.path) else {
+        // El bookmark sigue a la carpeta si se renombró. Escanear la ruta nueva
+        // sin actualizar el root dejaba sus assets fuera de toda carpeta.
+        if !root.exists, let resolved, let rootId = root.id {
+            let newPath = resolved.url.canonicalPath
+            if newPath != root.path, resolved.url.exists, !newPath.contains("/.Trash") {
+                do {
+                    try await rootRepo.relocate(id: rootId, from: root.path, to: newPath)
+                    Logger.indexing.info("Carpeta reubicada: \(root.path) -> \(newPath)")
+                    root.path = newPath
+                } catch {
+                    Logger.indexing.error("No se pudo reubicar \(root.path): \(error)")
+                    return
+                }
+            }
+        }
+
+        guard root.exists else {
             Logger.indexing.warning("Root no accesible: \(root.path)")
+            return
+        }
+
+        let scanURL = URL(fileURLWithPath: root.url.canonicalPath, isDirectory: true)
+
+        // Una sola consulta en lugar de una por archivo. Incluye los eliminados:
+        // si el archivo volvió, se recupera con sus tags y personas.
+        let known: [String: Asset]
+        do {
+            known = Dictionary(
+                try await assetRepo.findByRoot(scanURL.path, includeDeleted: true).map { ($0.filePath, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+        } catch {
+            Logger.indexing.error("No se pudo leer la biblioteca de \(root.path): \(error)")
             return
         }
 
         Logger.indexing.info("Escaneando \(root.path)")
         onProgress?(0, 0)
 
+        let unreadable = UnreadablePaths()
         guard let enumerator = FileManager.default.enumerator(
-            at: url,
+            at: scanURL,
             includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey],
-            options: [.skipsHiddenFiles, .skipsPackageDescendants]
+            options: [.skipsHiddenFiles, .skipsPackageDescendants],
+            errorHandler: { url, error in
+                Logger.indexing.warning("No se pudo leer \(url.path): \(error)")
+                unreadable.paths.append(url.path)
+                return true
+            }
         ) else {
             Logger.indexing.warning("No se pudo enumerar root: \(root.path)")
             return
@@ -82,10 +128,11 @@ final class IndexingService: @unchecked Sendable {
         var fsPaths = Set<String>()
 
         while let fileURL = enumerator.nextObject() as? URL {
-            guard isIndexableMediaFile(fileURL) else { continue }
+            guard fileURL.isIndexableMedia else { continue }
 
+            let path = fileURL.path
             processedCount += 1
-            fsPaths.insert(fileURL.path)
+            fsPaths.insert(path)
 
             let now = Date.now.timeIntervalSinceReferenceDate
             if (now - lastProgressEmit) >= progressInterval {
@@ -93,63 +140,73 @@ final class IndexingService: @unchecked Sendable {
                 onProgress?(processedCount, 0)
             }
 
-            let path = fileURL.path
-            let existing = try? await assetRepo.findByPath(path)
             let resourceValues = try? fileURL.resourceValues(forKeys: [
                 .creationDateKey,
                 .contentModificationDateKey,
                 .fileSizeKey
             ])
-
             let currentMod = resourceValues?.contentModificationDate ?? Date.now
             let currentSize = Int64(resourceValues?.fileSize ?? 0)
             let createdAt = resourceValues?.creationDate ?? currentMod
 
-            if let existing {
-                // La fecha persistida pierde la precisión sub-milisegundo de
-                // APFS; una comparación exacta re-indexaba todo en cada escaneo.
-                let modChanged = abs(existing.modifiedAt.timeIntervalSince(currentMod)) > 0.001
-                if modChanged || existing.fileSize != currentSize {
-                    do {
-                        let asset = try await indexFile(
-                            url: fileURL,
-                            root: root,
-                            existing: existing,
-                            fileSize: currentSize,
-                            createdAt: createdAt,
-                            modifiedAt: currentMod
-                        )
-                        onAssetIndexed?(asset)
-                    } catch {
-                        Logger.indexing.error("Error reindexando \(path): \(error)")
-                    }
+            // La fecha persistida pierde la precisión sub-milisegundo de
+            // APFS; una comparación exacta re-indexaba todo en cada escaneo.
+            if let existing = known[path],
+               abs(existing.modifiedAt.timeIntervalSince(currentMod)) <= 0.001,
+               existing.fileSize == currentSize {
+                if existing.deletedAt != nil {
+                    await revive(existing, in: root)
                 }
-            } else {
-                do {
-                    let asset = try await indexFile(
-                        url: fileURL,
-                        root: root,
-                        existing: nil,
-                        fileSize: currentSize,
-                        createdAt: createdAt,
-                        modifiedAt: currentMod
-                    )
-                    onAssetIndexed?(asset)
-                } catch {
-                    Logger.indexing.error("Error indexando \(path): \(error)")
-                }
+                continue
+            }
+
+            do {
+                let asset = try await indexFile(
+                    url: fileURL,
+                    root: root,
+                    existing: known[path],
+                    fileSize: currentSize,
+                    createdAt: createdAt,
+                    modifiedAt: currentMod
+                )
+                onAssetIndexed?(asset)
+            } catch {
+                Logger.indexing.error("Error indexando \(path): \(error)")
             }
         }
 
         onProgress?(processedCount, processedCount)
-        await detectDeletedOrMoved(rootPath: root.path, fsPaths: fsPaths)
+
+        // Si el volumen se fue a mitad del escaneo, lo que falta no está
+        // eliminado. Un disco externo o de red "vacío" suele ser lo mismo.
+        guard root.exists, root.storageKind == .local || !fsPaths.isEmpty else {
+            Logger.indexing.warning("Escaneo incompleto, no se marcan eliminados: \(root.path)")
+            return
+        }
+        await markMissing(rootPath: scanURL.path, fsPaths: fsPaths, unreadable: unreadable.paths)
 
         if let rootId = root.id {
             try? await rootRepo.updateLastScan(id: rootId, at: Date.now)
         }
     }
 
-    func runVisionPipeline(asset: Asset, id: Int64) async {
+    private func revive(_ asset: Asset, in root: LibraryRoot) async {
+        guard let id = asset.id else { return }
+        do {
+            try await assetRepo.revive(id: id)
+            var revived = asset
+            revived.deletedAt = nil
+            Logger.indexing.info("Archivo recuperado: \(asset.filePath)")
+            if asset.mediaType == .image || !root.storageKind.isNetworkMounted {
+                try? await thumbnailService.generate(for: revived)
+            }
+            onAssetIndexed?(revived)
+        } catch {
+            Logger.indexing.error("Error recuperando \(asset.filePath): \(error)")
+        }
+    }
+
+    func runVisionPipeline(asset: Asset, id: Int64, contentChanged: Bool = false) async {
         let url = asset.fileURL
 
         do {
@@ -159,37 +216,26 @@ final class IndexingService: @unchecked Sendable {
             let faces = result.faces
 
             let fullText = ocrResults.map(\.text).joined(separator: " ")
-            if !fullText.isEmpty {
-                let language = ocrResults.first?.language
-                try await visionRepo.saveOCR(assetId: id, text: fullText, language: language)
-            }
+            // Se guardan también los resultados vacíos, que borran los anteriores.
+            try await visionRepo.saveOCR(assetId: id, text: fullText, language: ocrResults.first?.language)
+            try await visionRepo.saveClassifications(assetId: id, classifications.map {
+                VisionClassification(assetId: id, label: $0.label, confidence: $0.confidence)
+            })
 
-            if !classifications.isEmpty {
-                let records = classifications.map {
-                    VisionClassification(assetId: id, label: $0.label, confidence: $0.confidence)
-                }
-                try await visionRepo.saveClassifications(records)
+            let detected = faces.map {
+                FaceObservation(
+                    id: nil, assetId: id,
+                    bboxX: $0.bboxX, bboxY: $0.bboxY,
+                    bboxW: $0.bboxW, bboxH: $0.bboxH,
+                    quality: $0.quality, personId: nil,
+                    confidence: nil, isConfirmed: false, isReference: false,
+                    embedding: nil, clusterId: nil
+                )
             }
-
-            try await visionRepo.deleteUnconfirmedFaces(assetId: id)
-            if !faces.isEmpty {
-                let records = faces.map {
-                    FaceObservation(
-                        id: nil, assetId: id,
-                        bboxX: $0.bboxX, bboxY: $0.bboxY,
-                        bboxW: $0.bboxW, bboxH: $0.bboxH,
-                        quality: $0.quality, personId: nil,
-                        confidence: nil, isConfirmed: false, isReference: false,
-                        embedding: nil, clusterId: nil
-                    )
-                }
-                try await visionRepo.saveFaceObservations(records)
-                try await visionRepo.deleteDuplicateUnassignedFaces()
-                let savedFaces = try await visionRepo.facesFor(assetId: id)
-                for face in savedFaces where !VisionService.isFaceEmbeddingData(face.embedding) {
-                    await clusteringService.computeEmbedding(for: face)
-                }
-            }
+            try await visionRepo.reconcileFaces(assetId: id, detected: detected, contentChanged: contentChanged)
+            let pending = try await visionRepo.facesFor(assetId: id)
+                .filter { !$0.hasCurrentEmbedding }
+            await clusteringService.computeEmbeddings(for: pending)
 
             Logger.indexing.info("Vision completado para \(url.lastPathComponent): OCR=\(ocrResults.count) Class=\(classifications.count) Faces=\(faces.count)")
         } catch {
@@ -197,35 +243,35 @@ final class IndexingService: @unchecked Sendable {
         }
     }
 
-    private func detectDeletedOrMoved(rootPath: String, fsPaths: Set<String>) async {
+    // Los archivos movidos ya se resolvieron en indexFile, que reasigna la fila
+    // original a la ruta nueva: lo que queda sin archivo está eliminado.
+    private func markMissing(rootPath: String, fsPaths: Set<String>, unreadable: [String]) async {
         do {
-            let dbPaths = try await assetRepo.allPathsForRoot(rootPath)
-            let missing = dbPaths.subtracting(fsPaths)
-
-            for path in missing {
-                guard let asset = try? await assetRepo.findByPath(path) else { continue }
-
-                if let match = try? await assetRepo.findByHash(asset.fileHash),
-                   let matchId = match.id,
-                   let assetId = asset.id,
-                   match.id != asset.id,
-                   fsPaths.contains(match.filePath) {
-                    do {
-                        try await assetRepo.resolveMove(of: assetId, to: match.filePath, duplicateId: matchId)
-                        Logger.indexing.info("Archivo movido: \(path) -> \(match.filePath)")
-                    } catch {
-                        Logger.indexing.error("Error resolviendo movimiento de \(path): \(error)")
-                    }
-                } else {
-                    if let id = asset.id {
-                        try? await assetRepo.markDeleted(id: id)
-                        await thumbnailService.removeThumbnails(for: asset)
-                        Logger.indexing.info("Archivo eliminado: \(path)")
-                    }
+            let seenIgnoringCase = Set(fsPaths.map { $0.lowercased() })
+            let missing = try await assetRepo.findByRoot(rootPath).filter { !fsPaths.contains($0.filePath) }
+            for asset in missing {
+                let couldNotRead = unreadable.contains {
+                    asset.filePath == $0 || asset.filePath.hasPrefix($0.hasSuffix("/") ? $0 : $0 + "/")
                 }
+                // Si existe pero no se vio, llegó durante el escaneo; salvo que
+                // solo cambiaran mayúsculas en el nombre, que es la misma ruta.
+                let appearedDuringScan = asset.exists && !seenIgnoringCase.contains(asset.filePath.lowercased())
+                guard !couldNotRead, !appearedDuringScan, let id = asset.id else { continue }
+                try await assetRepo.markDeleted(id: id)
+                await thumbnailService.removeThumbnails(for: asset)
+                Logger.indexing.info("Archivo eliminado: \(asset.filePath)")
             }
         } catch {
             Logger.indexing.error("Error detectando eliminados: \(error)")
+        }
+    }
+
+    /// Fila cuyo archivo desapareció y tiene este mismo contenido: es el
+    /// archivo antes de moverlo. Si su disco está desmontado no se puede saber.
+    private func findMovedAsset(hash: String, newPath: String) async -> Asset? {
+        let candidates = (try? await assetRepo.findAllByHash(hash)) ?? []
+        return candidates.first {
+            $0.filePath != newPath && !$0.exists && $0.fileURL.isVolumeMounted
         }
     }
 
@@ -245,36 +291,17 @@ final class IndexingService: @unchecked Sendable {
         var existing = existing
 
         let hash = if isNetworkMounted {
-            existing?.fileHash ?? Self.networkFingerprint(url: url, fileSize: fileSize, modifiedAt: modifiedAt)
+            Self.networkFingerprint(url: url, fileSize: fileSize, modifiedAt: modifiedAt)
         } else {
             try await fileHasher.hash(url: url)
         }
 
         if !isNetworkMounted, existing == nil,
-           let moved = try? await assetRepo.findByHash(hash),
-           let movedId = moved.id,
-           moved.filePath != url.path,
-           !FileManager.default.fileExists(atPath: moved.filePath) {
-            try? await assetRepo.updatePath(id: movedId, newPath: url.path)
-            existing = Asset(
-                id: movedId,
-                filePath: url.path,
-                fileHash: moved.fileHash,
-                fileSize: moved.fileSize,
-                mimeType: moved.mimeType,
-                mediaType: moved.mediaType,
-                width: moved.width,
-                height: moved.height,
-                durationMs: moved.durationMs,
-                createdAt: moved.createdAt,
-                modifiedAt: moved.modifiedAt,
-                importedAt: moved.importedAt,
-                indexedAt: moved.indexedAt,
-                indexingVersion: moved.indexingVersion,
-                deletedAt: moved.deletedAt,
-                source: moved.source,
-                sourceAccount: moved.sourceAccount
-            )
+           let moved = await findMovedAsset(hash: hash, newPath: url.path),
+           let movedId = moved.id {
+            try await assetRepo.updatePath(id: movedId, newPath: url.path)
+            existing = moved
+            existing?.filePath = url.path
             Logger.indexing.info("Ruta actualizada por hash: \(moved.filePath) -> \(url.path)")
         }
 
@@ -325,6 +352,12 @@ final class IndexingService: @unchecked Sendable {
 
         let saved = try await assetRepo.upsert(asset)
 
+        // La miniatura se guarda por hash: la del contenido anterior sobra.
+        let contentChanged = existing.map { $0.fileHash != hash } ?? false
+        if contentChanged, let existing {
+            await thumbnailService.removeThumbnails(for: existing)
+        }
+
         if !isNetworkMounted || saved.mediaType == .image {
             do {
                 try await thumbnailService.generate(for: saved)
@@ -334,7 +367,7 @@ final class IndexingService: @unchecked Sendable {
         }
 
         if !isNetworkMounted, saved.mediaType == .image, let savedId = saved.id {
-            await runVisionPipeline(asset: saved, id: savedId)
+            await runVisionPipeline(asset: saved, id: savedId, contentChanged: contentChanged)
         }
 
         return saved
@@ -346,12 +379,6 @@ final class IndexingService: @unchecked Sendable {
         return digest.map { byte in
             String(byte, radix: 16, uppercase: false).padding(toLength: 2, withPad: "0", startingAt: 0)
         }.joined()
-    }
-
-    private func isIndexableMediaFile(_ fileURL: URL) -> Bool {
-        let filename = fileURL.lastPathComponent
-        guard !filename.hasPrefix("._") else { return false }
-        return fileURL.isImage || fileURL.isVideo
     }
 
     private func extractImageDimensions(url: URL) -> (width: Int, height: Int)? {
@@ -386,4 +413,9 @@ final class IndexingService: @unchecked Sendable {
 
         return (width, height, durationMs)
     }
+}
+
+// El manejador de errores del enumerador se invoca en el mismo hilo que lo recorre.
+private final class UnreadablePaths: @unchecked Sendable {
+    var paths: [String] = []
 }

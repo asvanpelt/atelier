@@ -159,13 +159,17 @@ final class TagRepository: @unchecked Sendable {
         }
     }
 
-    func assetCountFor(tagId: Int64) async throws -> Int {
+    func assetCounts() async throws -> [Int64: Int] {
         let pool = try db.pool
         return try await pool.read { db in
-            try Int.fetchOne(db, sql:
-                "SELECT COUNT(*) FROM asset_tags WHERE tag_id = ?",
-                arguments: [tagId]
-            ) ?? 0
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT at.tag_id, COUNT(*) AS c
+                FROM asset_tags at
+                JOIN assets a ON a.id = at.asset_id
+                WHERE a.deleted_at IS NULL
+                GROUP BY at.tag_id
+                """)
+            return Dictionary(uniqueKeysWithValues: rows.map { ($0["tag_id"] as Int64, $0["c"] as Int) })
         }
     }
 

@@ -1,38 +1,36 @@
 import Foundation
 
 final class FileWatcher: @unchecked Sendable {
+    private typealias Snapshot = [String: Date]
+
     private var pollingTask: Task<Void, Never>?
-    private var watchedRoots: [LibraryRoot] = []
-    private var lastCheck: [URL: Date] = [:]
-    private var lastRootScan: [Int64: Date] = [:]
-    var onChange: (([LibraryRoot]) -> Void)?
+    private let lock = NSLock()
+    // Último estado visto de cada carpeta, por ruta. Protegido por `lock`.
+    private var snapshots: [String: Snapshot] = [:]
+    var onChange: (@MainActor ([LibraryRoot]) -> Void)?
     let scanInterval: TimeInterval
     let networkScanInterval: TimeInterval
 
     init(scanInterval: TimeInterval = 30, networkScanInterval: TimeInterval = 300) {
-        self.scanInterval = scanInterval
-        self.networkScanInterval = networkScanInterval
+        // Con 0 el sondeo sería un bucle continuo.
+        self.scanInterval = max(5, scanInterval)
+        self.networkScanInterval = max(self.scanInterval, networkScanInterval)
     }
 
     func watch(roots: [LibraryRoot]) {
-        stop()
-        watchedRoots = roots
-        lastCheck = [:]
-        lastRootScan = [:]
+        pollingTask?.cancel()
+        let paths = Set(roots.map(\.path))
+        // Las carpetas que ya se vigilaban conservan su estado.
+        lock.withLock { snapshots = snapshots.filter { paths.contains($0.key) } }
 
         // La enumeración recursiva corre fuera del main thread (con
         // bibliotecas grandes congelaba la UI cada ciclo); el callback
         // vuelve al MainActor.
         pollingTask = Task.detached(priority: .utility) { [weak self] in
-            // La primera pasada solo registra el estado actual sin notificar:
-            // antes reportaba la biblioteca entera y provocaba un re-escaneo
-            // completo de todos los roots al poco de arrancar.
-            self?.checkForChanges(notify: false)
+            var lastScan: [String: Date] = [:]
             while !Task.isCancelled {
-                guard let self else { return }
-                try? await Task.sleep(for: .seconds(self.scanInterval))
-                guard !Task.isCancelled else { return }
-                self.checkForChanges(notify: true)
+                guard let interval = self?.poll(roots: roots, lastScan: &lastScan) else { return }
+                try? await Task.sleep(for: .seconds(interval))
             }
         }
     }
@@ -40,68 +38,45 @@ final class FileWatcher: @unchecked Sendable {
     func stop() {
         pollingTask?.cancel()
         pollingTask = nil
-        watchedRoots = []
+        lock.withLock { snapshots = [:] }
     }
 
-    func triggerScan() {
-        checkForChanges(notify: true)
-    }
+    private func poll(roots: [LibraryRoot], lastScan: inout [String: Date]) -> TimeInterval {
+        var changed: [LibraryRoot] = []
 
-    private func checkForChanges(notify: Bool) {
-        let now = Date()
-        var changedRoots: [LibraryRoot] = []
+        for root in roots {
+            let interval = root.storageKind.isNetworkMounted ? networkScanInterval : scanInterval
+            if let last = lastScan[root.path], Date.now.timeIntervalSince(last) < interval { continue }
+            // Un disco desconectado no es un cambio en la carpeta.
+            guard root.exists, let current = snapshot(of: root.url), !Task.isCancelled else { continue }
+            lastScan[root.path] = .now
 
-        for root in watchedRoots where isDueForScan(root, now: now) {
-            let fsItems = allMediaFiles(in: root.url)
-            if !fsItems.isEmpty {
-                changedRoots.append(root)
-            }
-            if let id = root.id {
-                lastRootScan[id] = now
+            // La primera pasada solo registra el estado: avisar provocaría un
+            // re-escaneo de toda la biblioteca al arrancar.
+            let previous = lock.withLock { snapshots.updateValue(current, forKey: root.path) }
+            if let previous, previous != current {
+                changed.append(root)
             }
         }
 
-        guard notify, !changedRoots.isEmpty, let onChange else { return }
-        Task { @MainActor in
-            onChange(changedRoots)
+        if !changed.isEmpty, !Task.isCancelled, let onChange {
+            Task { @MainActor [changed] in onChange(changed) }
         }
+        return scanInterval
     }
 
-    private func isDueForScan(_ root: LibraryRoot, now: Date) -> Bool {
-        guard let id = root.id else { return true }
-        guard let lastScan = lastRootScan[id] else { return true }
-
-        let interval = root.storageKind.isNetworkMounted
-            ? max(scanInterval, networkScanInterval)
-            : scanInterval
-
-        return now.timeIntervalSince(lastScan) >= interval
-    }
-
-    private func allMediaFiles(in directory: URL) -> [URL] {
+    private func snapshot(of directory: URL) -> Snapshot? {
         guard let enumerator = FileManager.default.enumerator(
             at: directory,
-            includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey],
+            includingPropertiesForKeys: [.contentModificationDateKey],
             options: [.skipsHiddenFiles, .skipsPackageDescendants]
-        ) else { return [] }
+        ) else { return nil }
 
-        var files: [URL] = []
-
-        for case let fileURL as URL in enumerator {
-            let filename = fileURL.lastPathComponent
-            guard !filename.hasPrefix("._"), fileURL.isImage || fileURL.isVideo else { continue }
-
-            let lastMod: Date? = lastCheck[fileURL]
-            let currentMod = (try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-
-            if lastMod == nil || currentMod != lastMod {
-                files.append(fileURL)
-            }
-            // Sin fecha legible se guarda un centinela: asignar nil borraría
-            // la clave y el archivo se reportaría como nuevo en cada pasada.
-            lastCheck[fileURL] = currentMod ?? .distantPast
+        var files: Snapshot = [:]
+        for case let fileURL as URL in enumerator where fileURL.isIndexableMedia {
+            let modified = (try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            files[fileURL.path] = modified ?? .distantPast
         }
-
         return files
     }
 }

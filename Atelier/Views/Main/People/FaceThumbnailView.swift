@@ -8,6 +8,7 @@ struct FaceThumbnailView: View {
     let size: CGFloat
 
     @State private var image: NSImage?
+    @State private var failed = false
     @State private var isHovering = false
 
     var body: some View {
@@ -22,6 +23,10 @@ struct FaceThumbnailView: View {
                     .scaledToFill()
                     .frame(width: size, height: size)
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            } else if failed {
+                Image(systemName: "person.crop.square")
+                    .font(.title)
+                    .foregroundStyle(.secondary)
             } else {
                 ProgressView()
                     .controlSize(.small)
@@ -40,8 +45,12 @@ struct FaceThumbnailView: View {
     }
 
     private func load() async {
-        await MainActor.run { self.image = nil }
-        guard let asset = (try? await assetRepo.find(id: face.assetId)) ?? nil else { return }
+        image = nil
+        failed = false
+        guard let asset = (try? await assetRepo.find(id: face.assetId)) ?? nil else {
+            failed = true
+            return
+        }
         let cached = await thumbnailService.thumbnail(for: asset, size: ThumbnailService.gridSize)
         let url: URL?
         if let cached {
@@ -51,29 +60,17 @@ struct FaceThumbnailView: View {
         }
         let source = url ?? asset.fileURL
         let cropped = await Self.crop(source: source, face: face, output: size * 2)
-        await MainActor.run {
-            guard self.face.id == face.id else { return }
-            self.image = cropped
-        }
+        guard !Task.isCancelled else { return }
+        image = cropped
+        failed = cropped == nil
     }
 
     nonisolated static func crop(source: URL, face: FaceObservation, output: CGFloat) async -> NSImage? {
         guard let image = NSImage(contentsOf: source) else { return nil }
-        let imgSize = image.size
-        let pad: Double = 0.15
-        let cx = face.bboxX + face.bboxW / 2
-        let cy = face.bboxY + face.bboxH / 2
-        let side = max(face.bboxW, face.bboxH) * (1 + pad)
-        let nx = max(0, cx - side / 2)
-        let ny = max(0, cy - side / 2)
-        let nw = min(side, 1 - nx)
-        let nh = min(side, 1 - ny)
-
-        let rect = CGRect(
-            x: nx * imgSize.width,
-            y: ny * imgSize.height,
-            width: nw * imgSize.width,
-            height: nh * imgSize.height
+        let rect = FaceCropGeometry.square(
+            around: CGRect(x: face.bboxX, y: face.bboxY, width: face.bboxW, height: face.bboxH),
+            in: image.size,
+            padding: 0.15
         )
 
         let result = NSImage(size: NSSize(width: output, height: output))

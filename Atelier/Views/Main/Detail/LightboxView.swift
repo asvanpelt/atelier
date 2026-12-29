@@ -367,10 +367,9 @@ struct LightboxView: View {
         }
 
         // 1) Placeholder instantáneo desde thumbnail.
-        if let thumb = thumbnailImage(for: asset) {
-            displayedImage = thumb
-            displayedImageIsFull = false
-        }
+        // Sin miniatura se limpia: si no, quedaba la imagen del asset anterior.
+        displayedImage = thumbnailImage(for: asset)
+        displayedImageIsFull = false
 
         let url = asset.fileURL
         let targetId = asset.id

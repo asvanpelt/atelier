@@ -11,9 +11,19 @@ set -euo pipefail
 CONFIG="${1:-release}"
 APP_NAME="Atelier"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-DEST_APP="/Applications/${APP_NAME}.app"
+DEST_APP="${ATELIER_DEST:-/Applications}/${APP_NAME}.app"
 
 cd "$REPO_ROOT"
+
+# Command Line Tools no incluye las macros de SwiftUI ni coremlc.
+if ! xcrun --find coremlc >/dev/null 2>&1; then
+    if [ -d /Applications/Xcode.app/Contents/Developer ]; then
+        export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+    else
+        echo "❌ Hace falta Xcode completo: instalalo desde la App Store y abrilo una vez."
+        exit 1
+    fi
+fi
 
 echo "🛠  Compilando con SPM (${CONFIG})…"
 swift build -c "$CONFIG"
@@ -24,6 +34,11 @@ RESOURCE_BUNDLE="${BUILD_DIR}/${APP_NAME}_${APP_NAME}.bundle"
 
 if [ ! -f "$BIN" ]; then
     echo "❌ Binario no encontrado en $BIN"
+    exit 1
+fi
+
+if [ ! -d "$RESOURCE_BUNDLE" ]; then
+    echo "❌ Bundle de recursos no encontrado en $RESOURCE_BUNDLE"
     exit 1
 fi
 
@@ -59,18 +74,12 @@ for asset in logo.png logo_trans.png; do
     fi
 done
 
-# Quitar quarantine y firmar ad-hoc
+# Quitar quarantine y firmar ad-hoc el bundle completo. Los recursos van solo
+# en Contents/Resources (ver AppResources): en la raíz invalidaban la firma.
 xattr -dr com.apple.quarantine "$DEST_APP" 2>/dev/null || true
 echo "🔏 Firmando ad-hoc…"
-codesign --force --sign - "$DEST_APP/Contents/MacOS/${APP_NAME}"
-
-# El accessor de recursos generado por SwiftPM para ejecutables busca primero
-# el bundle en Bundle.main.bundleURL/Atelier_Atelier.bundle. En un .app local
-# eso es la raíz del contenedor, pero codesign no acepta sellar contenido ahí;
-# se copia después de firmar el ejecutable.
-if [ -d "$RESOURCE_BUNDLE" ]; then
-    cp -R "$RESOURCE_BUNDLE" "$DEST_APP/"
-fi
+codesign --force --sign - "$DEST_APP"
+codesign --verify --strict "$DEST_APP"
 
 # Re-registrar en Launch Services + Spotlight
 echo "🔄 Refrescando Launch Services / Spotlight…"

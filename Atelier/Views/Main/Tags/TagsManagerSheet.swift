@@ -431,12 +431,7 @@ struct TagsManagerSheet: View {
     private func reload() async {
         do {
             tags = try await tagRepo.findAll()
-            var counts: [Int64: Int] = [:]
-            for t in tags {
-                guard let id = t.id else { continue }
-                counts[id] = try await tagRepo.assetCountFor(tagId: id)
-            }
-            assetCounts = counts
+            assetCounts = try await tagRepo.assetCounts()
             if selectedTagId == nil {
                 selectedTagId = filteredTags.first?.id
             }

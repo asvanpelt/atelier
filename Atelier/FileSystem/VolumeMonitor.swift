@@ -2,13 +2,14 @@ import Foundation
 import AppKit
 
 final class VolumeMonitor: @unchecked Sendable {
-    var onMount: ((URL) -> Void)?
-    var onUnmount: ((URL) -> Void)?
+    var onMount: (@MainActor (URL) -> Void)?
+    var onUnmount: (@MainActor (URL) -> Void)?
 
     private var mountObserver: NSObjectProtocol?
     private var unmountObserver: NSObjectProtocol?
 
     func start() {
+        stop()
         let workspace = NSWorkspace.shared
         let notificationCenter = workspace.notificationCenter
 
@@ -19,17 +20,17 @@ final class VolumeMonitor: @unchecked Sendable {
         ) { [weak self] notification in
             guard let self,
                   let url = notification.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL else { return }
-            self.onMount?(url)
+            MainActor.assumeIsolated { self.onMount?(url) }
         }
 
         unmountObserver = notificationCenter.addObserver(
-            forName: NSWorkspace.willUnmountNotification,
+            forName: NSWorkspace.didUnmountNotification,
             object: nil,
             queue: .main
         ) { [weak self] notification in
             guard let self,
                   let url = notification.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL else { return }
-            self.onUnmount?(url)
+            MainActor.assumeIsolated { self.onUnmount?(url) }
         }
     }
 

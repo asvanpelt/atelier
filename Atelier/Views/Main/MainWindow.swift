@@ -27,7 +27,7 @@ struct MainWindow: View {
     let glassTheme: GlassTheme
 
     @State private var gridVM: GridViewModel
-    @State private var libraryRoots: [LibraryRoot] = []
+    private var libraryRoots: [LibraryRoot] { libraryService.roots }
     @State private var isScanning = false
     @State private var scanTotal = 0
     @State private var scanCurrent = 0
@@ -40,11 +40,17 @@ struct MainWindow: View {
     @State private var lightboxItem: LightboxItem?
     @State private var selectedItem: SidebarItem?
     @State private var searchText = ""
+    @State private var searchTask: Task<Void, Never>?
     @AppStorage("gridCellSize") private var cellSize: Double = 200
     @AppStorage("assetSortMode") private var assetSortModeRaw = AssetSortMode.importedNewest.rawValue
     @AppStorage("assetTypeFilter") private var assetTypeFilterRaw = AssetTypeFilter.all.rawValue
     @State private var showInspector = false
     @State private var inspectedAsset: Asset?
+    @State private var faceTarget: FaceTarget?
+    // Dos contadores: así el inspector y "Administrar caras" se avisan entre
+    // sí sin entrar en un ciclo de recargas.
+    @State private var inspectorFacesVersion = 0
+    @State private var managerFacesVersion = 0
     @State private var showWelcome = false
     @State private var allTags: [Tag] = []
     @State private var allPersons: [Person] = []
@@ -117,7 +123,16 @@ struct MainWindow: View {
                             asset: asset,
                             tagRepo: tagRepo,
                             visionRepo: visionRepo,
-                            personRepo: personRepo
+                            personRepo: personRepo,
+                            assetRepo: assetRepo,
+                            thumbnailService: thumbnailService,
+                            facesVersion: inspectorFacesVersion,
+                            onTagsChanged: { await loadTagsAndPersons() },
+                            onFacesChanged: { managerFacesVersion += 1 },
+                            onOpenFace: { target in
+                                faceTarget = target
+                                selectedItem = .faces
+                            }
                         )
                     }
                 }
@@ -187,7 +202,10 @@ struct MainWindow: View {
             .sheet(isPresented: $showTagsManager) {
                 TagsManagerSheet(
                     tagRepo: tagRepo,
-                    onClose: { showTagsManager = false },
+                    onClose: {
+                        showTagsManager = false
+                        Task { await loadTagsAndPersons() }
+                    },
                     onFilterByTag: { tag in
                         Task { await filterByTag(tag) }
                     }
@@ -202,11 +220,21 @@ struct MainWindow: View {
                     onSkip: { showWelcome = false }
                 )
             }
-            .searchable(text: $searchText, placement: .sidebar, prompt: "Buscar por nombre...")
+            .searchable(text: $searchText, placement: .sidebar, prompt: "Nombre, texto, tag, persona…")
             .onChange(of: searchText) { _, newValue in
-                Task {
+                searchTask?.cancel()
+                searchTask = Task {
+                    try? await Task.sleep(for: .milliseconds(250))
+                    guard !Task.isCancelled else { return }
                     await gridVM.search(newValue)
                 }
+            }
+            .onChange(of: libraryRoots.map(\.path)) { _, _ in
+                startFileWatcher()
+                Task { await reloadLibrary() }
+            }
+            .onChange(of: libraryService.contentVersion) { _, _ in
+                Task { await reloadLibrary() }
             }
             .onChange(of: assetSortModeRaw) { _, _ in
                 Task { await applyGridDisplayOptions() }
@@ -263,6 +291,7 @@ struct MainWindow: View {
                     Button(action: { showInspector.toggle() }) {
                         Label("Inspector", systemImage: "sidebar.right")
                     }
+                    .keyboardShortcut("i", modifiers: .command)
                     .help("Mostrar/ocultar inspector (⌘I)")
 
                     Button(action: { thumbnailsBlurred.toggle() }) {
@@ -365,7 +394,7 @@ struct MainWindow: View {
                 }
             }
             .task {
-                await loadRoots()
+                await libraryService.loadRoots()
                 await applyGridDisplayOptions(reload: false)
                 await gridVM.load()
                 await loadTagsAndPersons()
@@ -378,6 +407,7 @@ struct MainWindow: View {
                     }
                 }
                 startFileWatcher()
+                startVolumeMonitor()
             }
             .focusable()
             .toolbarBackground(.hidden, for: .windowToolbar)
@@ -437,6 +467,7 @@ struct MainWindow: View {
                                 Task {
                                     guard let id = tag.id else { return }
                                     try? await tagRepo.delete(id: id)
+                                    if selectedItem == .tag(id) { selectedItem = .all }
                                     await loadTagsAndPersons()
                                 }
                             }
@@ -467,6 +498,7 @@ struct MainWindow: View {
                                 Task {
                                     guard let id = person.id else { return }
                                     try? await personRepo.delete(id: id)
+                                    if selectedItem == .person(id) { selectedItem = .all }
                                     await loadTagsAndPersons()
                                 }
                             }
@@ -487,18 +519,18 @@ struct MainWindow: View {
                     // no pisar el filtro recién aplicado.
                     break
                 case .all:
-                    await gridVM.filterByRoot(nil)
+                    await gridVM.apply(.all)
                 case .faces:
                     // El contenido cambia a PeopleManagerView; el grid no se toca.
                     break
                 case .root(let rootId):
                     if let root = libraryRoots.first(where: { $0.id == rootId }) {
-                        await gridVM.filterByRoot(root.path)
+                        await gridVM.apply(.root(root.path))
                     }
                 case .tag(let tagId):
-                    await applyTagFilter(tagId)
+                    await gridVM.apply(.tag(tagId))
                 case .person(let personId):
-                    await applyPersonFilter(personId)
+                    await gridVM.apply(.person(personId))
                 }
             }
         }
@@ -554,12 +586,20 @@ struct MainWindow: View {
                 personRepo: personRepo,
                 visionRepo: visionRepo,
                 assetRepo: assetRepo,
-                thumbnailService: thumbnailService
+                thumbnailService: thumbnailService,
+                target: $faceTarget,
+                facesVersion: managerFacesVersion,
+                onPersonsChanged: {
+                    inspectorFacesVersion += 1
+                    await loadTagsAndPersons()
+                }
             )
         } else if libraryRoots.isEmpty && !showWelcome {
             emptyState
         } else if gridVM.assets.isEmpty && !gridVM.isLoading && !searchText.isEmpty {
             noSearchResults
+        } else if gridVM.assets.isEmpty && !gridVM.isLoading && gridVM.totalCount > 0 {
+            noMatchesState
         } else if gridVM.assets.isEmpty && !gridVM.isLoading {
             noResultsState
         } else {
@@ -567,6 +607,7 @@ struct MainWindow: View {
                 assets: $gridVM.assets,
                 cellSize: CGFloat(cellSize),
                 isBlurred: thumbnailsBlurred,
+                reloadToken: gridVM.reloadToken,
                 onSelect: { asset in
                     if thumbnailsBlurred || showInspector {
                         showInfo(for: asset)
@@ -616,6 +657,14 @@ struct MainWindow: View {
         }
     }
 
+    private var noMatchesState: some View {
+        ContentUnavailableView(
+            "Sin archivos en esta vista",
+            systemImage: "line.3.horizontal.decrease.circle",
+            description: Text("Ningún archivo coincide con el filtro actual. Si la carpeta es nueva, escaneala para indexarla.")
+        )
+    }
+
     private var noSearchResults: some View {
         ContentUnavailableView.search
     }
@@ -656,8 +705,7 @@ struct MainWindow: View {
             for url in panel.urls {
                 Task {
                     do {
-                        let root = try await libraryService.addRoot(url: url)
-                        libraryRoots.append(root)
+                        _ = try await libraryService.addRoot(url: url)
                     } catch {
                         Logger.ui.error("Error agregando root: \(error)")
                     }
@@ -666,36 +714,21 @@ struct MainWindow: View {
         }
     }
 
-    private func loadRoots() async {
-        await libraryService.loadRoots()
-        let roots = libraryService.roots
-        libraryRoots = roots
+    private func reloadLibrary() async {
+        await gridVM.refresh()
+        await loadTagsAndPersons()
+        await loadSourceSummary()
     }
 
     private func scanAll() async {
-        guard !isScanning else { return }
-        isScanning = true
-        scanCurrent = 0
-        scanTotal = 0
-
-        indexingService.onProgress = { current, total in
-            Task { @MainActor in
-                scanCurrent = current
-                scanTotal = total
-            }
-        }
-
-        for root in libraryRoots {
-            await indexingService.scanRoot(root)
-        }
-        await libraryService.pruneUnavailableAssets()
-
-        indexingService.onProgress = nil
-        isScanning = false
-        await gridVM.refresh()
+        await scan(libraryRoots, prune: true)
     }
 
     private func scanSingle(_ root: LibraryRoot) async {
+        await scan([root], prune: false)
+    }
+
+    private func scan(_ roots: [LibraryRoot], prune: Bool) async {
         guard !isScanning else { return }
         isScanning = true
         scanCurrent = 0
@@ -708,18 +741,24 @@ struct MainWindow: View {
             }
         }
 
-        await indexingService.scanRoot(root)
+        for root in roots {
+            await indexingService.scanRoot(root)
+        }
+        // El escaneo puede haber cambiado la ruta o la fecha de una carpeta.
+        await libraryService.loadRoots()
+        if prune {
+            await libraryService.pruneUnavailableAssets()
+        }
 
         indexingService.onProgress = nil
         isScanning = false
-        await gridVM.refresh()
+        await reloadLibrary()
     }
 
     private func removeRoot(_ root: LibraryRoot) async {
         guard let id = root.id else { return }
         do {
             try await libraryService.removeRoot(id: id)
-            libraryRoots.removeAll { $0.id == id }
             if selectedItem == .root(id) {
                 selectedItem = .all
             }
@@ -805,6 +844,8 @@ struct MainWindow: View {
         }
 
         Logger.ui.info("Reagrupación de caras completada: \(result.clusters) clusters, \(result.autoAssigned) autoasignadas")
+        inspectorFacesVersion += 1
+        managerFacesVersion += 1
         await loadTagsAndPersons()
     }
 
@@ -855,40 +896,17 @@ struct MainWindow: View {
     }
 
     private func filterBySource(_ source: String, account: String?) async {
-        do {
-            let assets = try await assetRepo.findBySource(source, account: account)
-            await gridVM.filterByAssetIds(assets.compactMap(\.id))
-            selectedItem = nil
-        } catch {
-            Logger.ui.error("Error filtrando por origen: \(error)")
-        }
+        selectedItem = nil
+        await gridVM.apply(.source(source, account: account))
     }
 
     private func filterByTag(_ tag: Tag) async {
         guard let tagId = tag.id else { return }
         if selectedItem == .tag(tagId) {
             // Ya estaba seleccionado: onChange no dispara, refrescar a mano.
-            await applyTagFilter(tagId)
+            await gridVM.apply(.tag(tagId))
         } else {
             selectedItem = .tag(tagId)
-        }
-    }
-
-    private func applyTagFilter(_ tagId: Int64) async {
-        do {
-            let ids = try await tagRepo.assetsFor(tagId: tagId)
-            await gridVM.filterByAssetIds(ids)
-        } catch {
-            Logger.ui.error("Error filtrando por tag: \(error)")
-        }
-    }
-
-    private func applyPersonFilter(_ personId: Int64) async {
-        do {
-            let ids = try await personRepo.assetIdsFor(personId: personId)
-            await gridVM.filterByAssetIds(ids)
-        } catch {
-            Logger.ui.error("Error filtrando por persona: \(error)")
         }
     }
 
@@ -904,17 +922,35 @@ struct MainWindow: View {
     // MARK: - FileWatcher
 
     private func startFileWatcher() {
-        guard !libraryRoots.isEmpty else { return }
-
-        fileWatcher.onChange = { [indexingService, gridVM] changedRoots in
-            Task {
-                for root in changedRoots {
-                    await indexingService.scanRoot(root)
-                }
-                await gridVM.refresh()
-            }
+        fileWatcher.onChange = { changedRoots in
+            Task { await rescan(changedRoots) }
         }
         fileWatcher.watch(roots: libraryRoots)
+    }
+
+    private func startVolumeMonitor() {
+        // Recargar las carpetas actualiza sus iconos y su tipo de volumen.
+        volumeMonitor.onMount = { volume in
+            Task {
+                await libraryService.loadRoots()
+                await rescan(libraryRoots.filter { $0.url.isDescendant(of: volume) || $0.path == volume.path })
+            }
+        }
+        volumeMonitor.onUnmount = { _ in
+            Task { await libraryService.loadRoots() }
+        }
+        volumeMonitor.start()
+    }
+
+    /// Escaneo en segundo plano, sin barra de progreso.
+    private func rescan(_ roots: [LibraryRoot]) async {
+        var scanned = false
+        for root in roots {
+            if await indexingService.scanRoot(root) { scanned = true }
+        }
+        guard scanned else { return }
+        await libraryService.loadRoots()
+        await reloadLibrary()
     }
 
     private func iconName(for root: LibraryRoot) -> String {

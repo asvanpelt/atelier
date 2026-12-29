@@ -111,7 +111,7 @@ struct AtelierApp: App {
         .defaultSize(width: 1000, height: 700)
 
         Window("Organizar biblioteca", id: "organize") {
-            OrganizeView(organizeService: organizeService)
+            OrganizeView(organizeService: organizeService, libraryService: libraryService)
         }
         .defaultSize(width: 1180, height: 720)
 

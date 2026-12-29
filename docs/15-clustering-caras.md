@@ -1,7 +1,20 @@
-# Clustering de caras (parked)
+# Clustering de caras
 
-> **Estado:** prototipo desactivado en UI. Schema y servicios quedan en el repo para retomarlo.
-> **Razón del freeze:** `VNGenerateImageFeaturePrintRequest` no es face-specific y todas las caras quedaron a distancias muy parecidas (un solo cluster gigante con threshold laxo, miles de clusters de 1 con threshold estricto). Necesitamos un modelo de embeddings entrenado para identidad facial antes de que el clustering aporte valor.
+> **Estado:** activo. Usa AdaFace IR-18 (CoreML, 512 dimensiones, distancia coseno), incluido en `Atelier/Resources/Models`.
+
+- **Alineación** (`FaceAlignment`): ojos, punta de la nariz y comisuras se llevan a la plantilla de 112×112 con la que se entrenó AdaFace. Si no se encuentran los rasgos, se usa un recorte cuadrado (`FaceCropGeometry`).
+- **Entrada del modelo**: canales en orden BGR. Se promedian la cara y su espejo.
+- **Agrupación** (`FaceGrouping`): enlace medio, no depende del orden de las fotos. Distancia máxima 0,70 (ajustable en Preferencias).
+- **"Reagrupar caras"** calcula los embeddings pendientes, asigna las caras y los grupos cercanos (0,60) a una persona confirmada y agrupa el resto.
+- **Versión** (`embedding_version`, M008): los embeddings de otra versión no son comparables; se ignoran y se recalculan. Al cambiar de modelo o de preparación, subir `FaceObservation.currentEmbeddingVersion`.
+- **Rechazos**: quitar una cara de una persona se guarda en `face_rejections` y la autoasignación lo respeta.
+- **Pendiente**: una cola de revisión para las autoasignaciones, que hoy quedan confirmadas, y apartar dibujos y detecciones falsas, que tienden a juntarse en un mismo grupo.
+
+---
+
+# Histórico: por qué se había desactivado
+
+Lo que sigue describe el prototipo anterior, basado en `VNFeaturePrint`. Se conserva como contexto; ya no refleja el código.
 
 ## Lo que ya está construido (sigue en el repo)
 

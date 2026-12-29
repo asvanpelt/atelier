@@ -70,6 +70,25 @@ final class LibraryRootRepository: @unchecked Sendable {
         }
     }
 
+    /// La carpeta cambió de ruta (renombrada, o el volumen montó con otro
+    /// nombre): se actualizan el root y las rutas de sus assets a la vez.
+    func relocate(id: Int64, from oldPath: String, to newPath: String) async throws {
+        let pool = try db.pool
+        try await pool.write { db in
+            try db.execute(sql: "UPDATE library_roots SET path = ? WHERE id = ?", arguments: [newPath, id])
+            let oldPrefix = oldPath + "/"
+            try db.execute(sql: """
+                UPDATE OR IGNORE assets SET file_path = ? || substr(file_path, ?)
+                WHERE substr(file_path, 1, ?) = ?
+                """, arguments: [
+                    newPath + "/",
+                    oldPrefix.unicodeScalars.count + 1,
+                    oldPrefix.unicodeScalars.count,
+                    oldPrefix,
+                ])
+        }
+    }
+
     func setEnabled(id: Int64, enabled: Bool) async throws {
         let pool = try db.pool
         try await pool.write { db in

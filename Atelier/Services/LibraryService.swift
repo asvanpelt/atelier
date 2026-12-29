@@ -12,7 +12,8 @@ final class LibraryService {
     private let thumbnailService: ThumbnailService
 
     var roots: [LibraryRoot] = []
-    var onRootsChanged: (([LibraryRoot]) -> Void)?
+    /// Cambia cuando otra ventana modifica archivos de la biblioteca.
+    private(set) var contentVersion = 0
 
     init(
         rootRepo: LibraryRootRepository,
@@ -31,14 +32,13 @@ final class LibraryService {
             let loaded = await refreshStorageKinds(for: try await rootRepo.findAll())
             roots = loaded
             Logger.database.info("\(loaded.count) library roots cargadas")
-            onRootsChanged?(loaded)
         } catch {
             Logger.database.error("Error cargando roots: \(error)")
         }
     }
 
     func addRoot(url: URL) async throws -> LibraryRoot {
-        let path = url.standardized.path
+        let path = url.canonicalPath
         if let existing = try await rootRepo.findByPath(path) {
             return existing
         }
@@ -59,46 +59,36 @@ final class LibraryService {
 
         let saved = try await rootRepo.insert(root)
         roots.append(saved)
-        onRootsChanged?(roots)
         return saved
     }
 
     func removeRoot(id: Int64) async throws {
         if let root = roots.first(where: { $0.id == id }) {
-            let assets = (try? await assetRepo.findByRoot(root.path)) ?? []
-            for asset in assets {
-                if let assetId = asset.id {
-                    try? await assetRepo.markDeleted(id: assetId)
-                }
-                await thumbnailService.removeThumbnails(for: asset)
+            let others = roots.filter { $0.id != id }
+            for asset in try await assetRepo.findByRoot(root.path) {
+                // Con carpetas anidadas, otra puede seguir incluyendo el archivo.
+                guard !others.contains(where: { asset.fileURL.isDescendant(of: $0.url) }) else { continue }
+                await markDeletedAndRemoveThumbnails(asset)
             }
         }
         try await rootRepo.delete(id: id)
         roots.removeAll { $0.id == id }
-        onRootsChanged?(roots)
+    }
+
+    func notifyContentChanged() {
+        contentVersion += 1
     }
 
     func pruneUnavailableAssets() async {
-        let activeRoots = roots
+        // Una carpeta que no está (disco desconectado) no significa que sus
+        // archivos se hayan eliminado.
+        let activeRoots = roots.map { (url: $0.url, skip: $0.storageKind == .networkMounted || !$0.exists) }
         let assets = (try? await assetRepo.findAll()) ?? []
 
         for asset in assets {
-            let belongsToActiveRoot = activeRoots.contains { root in
-                asset.fileURL.isDescendant(of: root.url)
-            }
-
-            if !belongsToActiveRoot {
-                await markDeletedAndRemoveThumbnails(asset)
-                continue
-            }
-
-            let owningRoot = activeRoots.first { root in
-                asset.fileURL.isDescendant(of: root.url)
-            }
-            if owningRoot?.storageKind == .networkMounted {
-                continue
-            }
-            guard !asset.exists else { continue }
+            let owners = activeRoots.filter { asset.fileURL.isDescendant(of: $0.url) }
+            if owners.contains(where: \.skip) { continue }
+            if !owners.isEmpty, asset.exists { continue }
             await markDeletedAndRemoveThumbnails(asset)
         }
     }

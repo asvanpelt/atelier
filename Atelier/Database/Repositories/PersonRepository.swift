@@ -41,7 +41,7 @@ final class PersonRepository: @unchecked Sendable {
     func delete(id: Int64) async throws {
         let pool = try db.pool
         try await pool.write { db in
-            try db.execute(sql: "UPDATE face_observations SET person_id = NULL WHERE person_id = ?", arguments: [id])
+            try db.execute(sql: "UPDATE face_observations SET person_id = NULL, is_confirmed = 0 WHERE person_id = ?", arguments: [id])
             try db.execute(sql: "DELETE FROM persons WHERE id = ?", arguments: [id])
         }
     }

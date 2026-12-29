@@ -54,7 +54,8 @@ extension Tag {
         guard let ns = namespace else {
             return (0.0, 0.0, 0.7)
         }
-        let hash = abs(ns.hashValue)
+        // hashValue cambia en cada arranque; FNV-1a mantiene el color estable.
+        let hash = ns.utf8.reduce(UInt64(14_695_981_039_346_656_037)) { ($0 ^ UInt64($1)) &* 1_099_511_628_211 }
         let hue = Double(hash % 360) / 360.0
         return (hue, 0.6, 0.8)
     }

@@ -5,12 +5,20 @@ struct InspectorPanel: View {
     let tagRepo: TagRepository
     let visionRepo: VisionRepository
     let personRepo: PersonRepository
+    let assetRepo: AssetRepository
+    let thumbnailService: ThumbnailService
+    /// Cambia cuando las caras se editan en otra vista.
+    var facesVersion = 0
+    var onTagsChanged: () async -> Void = {}
+    var onFacesChanged: () -> Void = {}
+    var onOpenFace: (FaceTarget) -> Void = { _ in }
 
     @State private var previewImage: NSImage?
     @State private var assetTags: [(tag: Tag, source: String, confidence: Double?)] = []
     @State private var classifications: [VisionClassification] = []
     @State private var ocrText: String?
     @State private var faceObservations: [FaceObservation] = []
+    @State private var relatedCounts: [FaceTarget: Int] = [:]
     @State private var allPersons: [Person] = []
     @State private var showAddTag = false
     @State private var newTagText = ""
@@ -21,6 +29,7 @@ struct InspectorPanel: View {
                 preview
                 fileInfo
                 sourceSection
+                facesSection
                 tagsSection
                 visionSection
                 metadataSection
@@ -33,6 +42,9 @@ struct InspectorPanel: View {
         .task(id: asset.id) {
             await loadPreviewImage()
             await loadVisionData()
+        }
+        .onChange(of: facesVersion) { _, _ in
+            Task { await loadVisionData() }
         }
     }
 
@@ -199,7 +211,7 @@ struct InspectorPanel: View {
 
     @ViewBuilder
     private var visionSection: some View {
-        let hasData = !classifications.isEmpty || ocrText != nil || !faceObservations.isEmpty
+        let hasData = !classifications.isEmpty || ocrText != nil
 
         if hasData {
             VStack(alignment: .leading, spacing: 8) {
@@ -235,86 +247,47 @@ struct InspectorPanel: View {
                             .textSelection(.enabled)
                     }
                 }
+            }
+        }
+    }
 
-                if !faceObservations.isEmpty {
-                    faceSection
+    @ViewBuilder
+    private var facesSection: some View {
+        if !faceObservations.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Rostros")
+                    Spacer()
+                    Text("\(faceObservations.count)")
+                        .monospacedDigit()
                 }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var faceSection: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text("\(faceObservations.count) cara\(faceObservations.count == 1 ? "" : "s") detectada\(faceObservations.count == 1 ? "" : "s")")
-                .font(.caption.weight(.medium))
-
-            ForEach(Array(faceObservations.enumerated()), id: \.element.id) { index, face in
-                faceRow(index: index, face: face)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func faceRow(index: Int, face: FaceObservation) -> some View {
-        HStack(spacing: 6) {
-            Text("Cara \(index + 1)")
-                .font(.caption)
+                .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.secondary)
-                .frame(width: 48, alignment: .leading)
 
-            if face.isConfirmed, let personId = face.personId,
-               let person = allPersons.first(where: { $0.id == personId }) {
-                assignedFaceLabel(person: person, face: face)
-            } else {
-                unassignedFacePicker(face: face)
+                VStack(spacing: 2) {
+                    ForEach(faceObservations, id: \.id) { face in
+                        let target = FaceTarget(face)
+                        InspectorFaceRow(
+                            face: face,
+                            person: person(for: target),
+                            relatedCount: relatedCounts[target] ?? 1,
+                            persons: allPersons,
+                            assetRepo: assetRepo,
+                            thumbnailService: thumbnailService,
+                            onOpen: { onOpenFace(target) },
+                            onAssign: { person in Task { await confirmFace(face, person: person) } },
+                            onUnassign: { Task { await rejectFace(face) } }
+                        )
+                    }
+                }
+                .padding(.horizontal, -6)
             }
         }
-        .padding(.vertical, 2)
     }
 
-    @ViewBuilder
-    private func assignedFaceLabel(person: Person, face: FaceObservation) -> some View {
-        Label(person.name, systemImage: "person.crop.circle.fill")
-            .font(.caption)
-            .foregroundStyle(.green)
-
-        Menu {
-            ForEach(allPersons, id: \.id) { p in
-                Button(p.name) {
-                    Task { await confirmFace(face, person: p) }
-                }
-            }
-            Divider()
-            Button("Desasignar", role: .destructive) {
-                Task { await rejectFace(face) }
-            }
-        } label: {
-            Image(systemName: "chevron.up.chevron.down")
-                .font(.caption2)
-        }
-        .menuStyle(.borderlessButton)
-        .frame(width: 16)
-    }
-
-    @ViewBuilder
-    private func unassignedFacePicker(face: FaceObservation) -> some View {
-        Menu {
-            ForEach(allPersons, id: \.id) { person in
-                Button(person.name) {
-                    Task { await confirmFace(face, person: person) }
-                }
-            }
-            if allPersons.isEmpty {
-                Text("No hay personas creadas")
-                    .foregroundStyle(.secondary)
-            }
-        } label: {
-            Label("Asignar persona", systemImage: "person.crop.circle.badge.questionmark")
-                .font(.caption)
-        }
-        .menuStyle(.borderlessButton)
-        .disabled(allPersons.isEmpty)
+    private func person(for target: FaceTarget) -> Person? {
+        guard case .person(let id) = target else { return nil }
+        return allPersons.first { $0.id == id }
     }
 
     @ViewBuilder
@@ -362,19 +335,40 @@ struct InspectorPanel: View {
             .appendingPathComponent("\(asset.id ?? 0).jpg")
 
         // Cargar en background para no bloquear el hilo principal.
-        previewImage = await Task.detached(priority: .userInitiated) {
+        let image = await Task.detached(priority: .userInitiated) {
             NSImage(contentsOf: thumbURL)
         }.value
+        // La selección pudo cambiar mientras se cargaba.
+        guard !Task.isCancelled else { return }
+        previewImage = image
     }
 
     private func loadVisionData() async {
         guard let assetId = asset.id else { return }
         do {
-            assetTags = try await tagRepo.tagsFor(assetId: assetId)
-            classifications = try await visionRepo.classificationsFor(assetId: assetId)
-            ocrText = try await visionRepo.ocrTextFor(assetId: assetId)
-            faceObservations = try await visionRepo.facesFor(assetId: assetId)
-            allPersons = try await personRepo.findAll()
+            let tags = try await tagRepo.tagsFor(assetId: assetId)
+            let labels = try await visionRepo.classificationsFor(assetId: assetId)
+            let text = try await visionRepo.ocrTextFor(assetId: assetId)
+            let faces = try await visionRepo.facesFor(assetId: assetId)
+            let persons = try await personRepo.findAll()
+            var counts: [FaceTarget: Int] = [:]
+            for target in Set(faces.map(FaceTarget.init)) {
+                switch target {
+                case .person(let id): counts[target] = try await visionRepo.faceCountFor(personId: id)
+                case .cluster(let id): counts[target] = try await visionRepo.faceCountFor(clusterId: id)
+                case .ungrouped: break
+                }
+            }
+            guard !Task.isCancelled, assetId == asset.id else { return }
+            assetTags = tags
+            classifications = labels
+            ocrText = text
+            // De izquierda a derecha, como se ven en la foto.
+            faceObservations = faces.sorted { $0.bboxX < $1.bboxX }
+            relatedCounts = counts
+            allPersons = persons
+        } catch is CancellationError {
+            return
         } catch {
             Logger.ui.error("Error cargando datos de Vision: \(error)")
         }
@@ -385,6 +379,7 @@ struct InspectorPanel: View {
         do {
             try await visionRepo.confirmFace(id: faceId, personId: personId)
             await loadVisionData()
+            onFacesChanged()
         } catch {
             Logger.ui.error("Error asignando cara a persona: \(error)")
         }
@@ -395,6 +390,7 @@ struct InspectorPanel: View {
         do {
             try await visionRepo.rejectFace(id: faceId)
             await loadVisionData()
+            onFacesChanged()
         } catch {
             Logger.ui.error("Error desasignando cara: \(error)")
         }
@@ -421,6 +417,7 @@ struct InspectorPanel: View {
             newTagText = ""
             showAddTag = false
             await loadVisionData()
+            await onTagsChanged()
         } catch {
             Logger.ui.error("Error agregando tag: \(error)")
         }

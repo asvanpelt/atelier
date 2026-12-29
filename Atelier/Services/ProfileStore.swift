@@ -93,8 +93,35 @@ final class ProfileStore {
     }
 
     private static func loadProfiles(from url: URL) -> [Profile] {
-        guard let data = try? Data(contentsOf: url) else { return [] }
-        return (try? JSONDecoder().decode([Profile].self, from: data)) ?? []
+        guard let data = try? Data(contentsOf: url) else {
+            return FileManager.default.fileExists(atPath: url.path) ? recoverProfiles(damagedIndex: url) : []
+        }
+        do {
+            return try JSONDecoder().decode([Profile].self, from: data)
+        } catch {
+            Logger.general.error("profiles.json ilegible: \(error)")
+            return recoverProfiles(damagedIndex: url)
+        }
+    }
+
+    /// Reconstruye el índice desde las carpetas de datos. Tratarlo como vacío
+    /// lo sobrescribía y dejaba huérfanos todos los perfiles.
+    private static func recoverProfiles(damagedIndex url: URL) -> [Profile] {
+        let fm = FileManager.default
+        let copy = url.deletingPathExtension()
+            .appendingPathExtension("danado-\(Int(Date.now.timeIntervalSince1970)).json")
+        try? fm.moveItem(at: url, to: copy)
+
+        let profilesDir = url.deletingLastPathComponent().appendingPathComponent("profiles", isDirectory: true)
+        let folders = (try? fm.contentsOfDirectory(atPath: profilesDir.path)) ?? []
+        let ids = folders.sorted().compactMap(UUID.init(uuidString:)).filter {
+            fm.fileExists(atPath: profilesDir.appendingPathComponent("\($0.uuidString)/atelier.db").path)
+        }
+        let recovered = ids.enumerated().map { index, id in
+            Profile(id: id, name: "Perfil recuperado \(index + 1)", icon: "photo.stack")
+        }
+        if !recovered.isEmpty { saveProfiles(recovered, to: url) }
+        return recovered
     }
 
     private static func saveProfiles(_ profiles: [Profile], to url: URL) {

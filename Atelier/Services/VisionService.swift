@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 import Vision
 import AppKit
@@ -104,6 +105,7 @@ actor VisionService {
 
         return observations
             .filter { $0.confidence > 0.3 }
+            .sorted { $0.confidence > $1.confidence }
             .prefix(20)
             .map { ClassificationResult(label: $0.identifier, confidence: Double($0.confidence)) }
     }
@@ -127,57 +129,61 @@ actor VisionService {
         }
     }
 
-    func runFaceEmbedding(url: URL, bbox: (x: Double, y: Double, w: Double, h: Double)) async throws -> Data? {
-        guard let image = loadCGImage(from: url) else { return nil }
-        let pad = 0.25
-        let cx = bbox.x + bbox.w / 2
-        let cy = bbox.y + bbox.h / 2
-        let side = max(bbox.w, bbox.h) * (1 + pad)
-        let nx = max(0, cx - side / 2)
-        let ny = max(0, cy - side / 2)
-        let nw = min(side, 1 - nx)
-        let nh = min(side, 1 - ny)
-
-        let cropRect = CGRect(
-            x: nx * Double(image.width),
-            y: (1 - ny - nh) * Double(image.height),
-            width: nw * Double(image.width),
-            height: nh * Double(image.height)
-        )
-        guard let cropped = image.cropping(to: cropRect) else { return nil }
-
-        let pixelBuffer = try makePixelBuffer(from: cropped, size: Self.faceEmbeddingInputSize)
+    /// Embeddings de varias caras de una misma imagen, que se decodifica una sola vez.
+    func runFaceEmbeddings(url: URL, bboxes: [CGRect]) async throws -> [Data?] {
+        guard let image = loadCGImage(from: url) else { throw VisionError.invalidImage }
         let model = try loadFaceEmbeddingModel()
-        let input = try MLDictionaryFeatureProvider(dictionary: [
-            "face_image": MLFeatureValue(pixelBuffer: pixelBuffer)
-        ])
-        let output = try await model.prediction(from: input)
-
-        guard let embedding = output.featureValue(for: "embedding")?.multiArrayValue else {
-            return nil
+        var results: [Data?] = []
+        for bbox in bboxes {
+            results.append(try await faceEmbedding(in: image, bbox: bbox, model: model))
         }
-        let floats = normalizedFloats(from: embedding)
-        guard floats.count == Self.faceEmbeddingDimension else { return nil }
-        return floats.withUnsafeBufferPointer { Data(buffer: $0) }
+        return results
     }
 
-    nonisolated static func decodeFeaturePrint(_ data: Data) -> VNFeaturePrintObservation? {
-        try? NSKeyedUnarchiver.unarchivedObject(ofClass: VNFeaturePrintObservation.self, from: data)
+    private func faceEmbedding(in image: CGImage, bbox: CGRect, model: MLModel) async throws -> Data? {
+        let transform = alignment(of: bbox, in: image) ?? Self.unalignedTransform(of: bbox, in: image)
+        // La cara y su espejo se promedian: compensa la pose y la luz lateral.
+        var sum = [Float](repeating: 0, count: Self.faceEmbeddingDimension)
+        for mirrored in [false, true] {
+            let pixelBuffer = try makeFaceBuffer(from: image, transform: transform, mirrored: mirrored)
+            let input = try MLDictionaryFeatureProvider(dictionary: [
+                "face_image": MLFeatureValue(pixelBuffer: pixelBuffer)
+            ])
+            let output = try await model.prediction(from: input)
+            guard let embedding = output.featureValue(for: "embedding")?.multiArrayValue,
+                  embedding.count == Self.faceEmbeddingDimension else { return nil }
+            sum = vDSP.add(sum, Self.normalized((0..<embedding.count).map { Float(truncating: embedding[$0]) }))
+        }
+        return Self.normalized(sum).withUnsafeBufferPointer { Data(buffer: $0) }
     }
 
-    nonisolated static func distance(_ a: Data, _ b: Data) -> Float? {
-        if let va = decodeFloatEmbedding(a), let vb = decodeFloatEmbedding(b), va.count == vb.count {
-            return cosineDistance(va, vb)
-        }
+    /// Lleva ojos, nariz y boca a la posición que espera el modelo.
+    private func alignment(of bbox: CGRect, in image: CGImage) -> CGAffineTransform? {
+        let request = VNDetectFaceLandmarksRequest()
+        request.inputFaceObservations = [VNFaceObservation(boundingBox: bbox)]
+        try? VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+        guard let found = request.results?.first?.landmarks,
+              let leftEye = found.leftEye, let rightEye = found.rightEye,
+              let nose = found.noseCrest, let lips = found.outerLips else { return nil }
 
-        guard let oa = decodeFeaturePrint(a), let ob = decodeFeaturePrint(b) else { return nil }
-        var dist: Float = 0
-        do {
-            try oa.computeDistance(&dist, to: ob)
-            return dist
-        } catch {
-            return nil
+        let size = CGSize(width: image.width, height: image.height)
+        func points(_ region: VNFaceLandmarkRegion2D) -> [CGPoint] {
+            region.pointsInImage(imageSize: size).map { CGPoint(x: $0.x, y: size.height - $0.y) }
         }
+        return FaceAlignment.transform(for: .init(
+            leftEye: points(leftEye), rightEye: points(rightEye), noseCrest: points(nose), lips: points(lips)
+        ))
+    }
+
+    /// Recorte cuadrado sin alinear, para caras en las que no se encuentran los rasgos.
+    private static func unalignedTransform(of bbox: CGRect, in image: CGImage) -> CGAffineTransform {
+        let size = CGSize(width: image.width, height: image.height)
+        let square = FaceCropGeometry.square(around: bbox, in: size, padding: 0.25)
+        let scale = CGFloat(faceEmbeddingInputSize) / square.width
+        return CGAffineTransform(
+            a: scale, b: 0, c: 0, d: scale,
+            tx: -square.minX * scale, ty: -(size.height - square.maxY) * scale
+        )
     }
 
     nonisolated static func isFaceEmbeddingData(_ data: Data?) -> Bool {
@@ -194,18 +200,9 @@ actor VisionService {
         }
     }
 
-    nonisolated private static func cosineDistance(_ a: [Float], _ b: [Float]) -> Float? {
-        guard a.count == b.count, !a.isEmpty else { return nil }
-        var dot: Float = 0
-        var normA: Float = 0
-        var normB: Float = 0
-        for idx in a.indices {
-            dot += a[idx] * b[idx]
-            normA += a[idx] * a[idx]
-            normB += b[idx] * b[idx]
-        }
-        guard normA > 0, normB > 0 else { return nil }
-        return 1 - dot / (sqrt(normA) * sqrt(normB))
+    /// Distancia coseno entre vectores ya normalizados.
+    nonisolated static func distance(_ a: [Float], _ b: [Float]) -> Float {
+        1 - vDSP.dot(a, b)
     }
 
     private func loadFaceEmbeddingModel() throws -> MLModel {
@@ -239,9 +236,10 @@ actor VisionService {
             try fileManager.removeItem(at: compiledURL)
         }
 
-        guard let packageURL = Bundle.module.url(
+        guard let packageURL = AppResources.bundle.url(
             forResource: "AdaFace_IR18",
-            withExtension: "mlpackage"
+            withExtension: "mlpackage",
+            subdirectory: "Models"
         ) else {
             throw VisionError.faceEmbeddingModelMissing
         }
@@ -253,7 +251,12 @@ actor VisionService {
         return model
     }
 
-    private func makePixelBuffer(from image: CGImage, size: Int) throws -> CVPixelBuffer {
+    /// `transform` va de píxeles de la imagen a píxeles del recorte, ambos con
+    /// el origen arriba a la izquierda.
+    private func makeFaceBuffer(
+        from image: CGImage, transform: CGAffineTransform, mirrored: Bool
+    ) throws -> CVPixelBuffer {
+        let size = Self.faceEmbeddingInputSize
         var pixelBuffer: CVPixelBuffer?
         let attributes: [CFString: Any] = [
             kCVPixelBufferCGImageCompatibilityKey: true,
@@ -287,19 +290,42 @@ actor VisionService {
             throw VisionError.pixelBufferCreationFailed
         }
 
+        context.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: size, height: size))
         context.interpolationQuality = .high
-        context.draw(image, in: CGRect(x: 0, y: 0, width: size, height: size))
+        // CGContext tiene el origen abajo.
+        context.translateBy(x: 0, y: CGFloat(size))
+        context.scaleBy(x: 1, y: -1)
+        if mirrored {
+            context.translateBy(x: CGFloat(size), y: 0)
+            context.scaleBy(x: -1, y: 1)
+        }
+        context.concatenate(transform)
+        context.translateBy(x: 0, y: CGFloat(image.height))
+        context.scaleBy(x: 1, y: -1)
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+
+        swapRedAndBlue(in: pixelBuffer)
         return pixelBuffer
     }
 
-    private func normalizedFloats(from array: MLMultiArray) -> [Float] {
-        var values = (0..<array.count).map { Float(truncating: array[$0]) }
-        let norm = sqrt(values.reduce(Float(0)) { $0 + $1 * $1 })
-        guard norm > 0 else { return values }
-        for idx in values.indices {
-            values[idx] /= norm
-        }
-        return values
+    /// AdaFace se entrenó con los canales en orden BGR y el modelo convertido
+    /// no los intercambia.
+    private func swapRedAndBlue(in buffer: CVPixelBuffer) {
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return }
+        var image = vImage_Buffer(
+            data: base,
+            height: vImagePixelCount(CVPixelBufferGetHeight(buffer)),
+            width: vImagePixelCount(CVPixelBufferGetWidth(buffer)),
+            rowBytes: CVPixelBufferGetBytesPerRow(buffer)
+        )
+        let map: [UInt8] = [2, 1, 0, 3]
+        vImagePermuteChannels_ARGB8888(&image, &image, map, vImage_Flags(kvImageNoFlags))
+    }
+
+    private static func normalized(_ values: [Float]) -> [Float] {
+        let norm = sqrt(vDSP.sumOfSquares(values))
+        return norm > 0 ? vDSP.divide(values, norm) : values
     }
 
     private func loadCGImage(from url: URL) -> CGImage? {

@@ -55,8 +55,12 @@ final class GridViewModel {
     var isScanning = false
     var scanProgress: String = ""
     var totalCount: Int = 0
-    var filterRootPath: String?
-    var searchQuery: String = ""
+    // El filtro se guarda como consulta, no como resultado: así reordenar o
+    // refrescar tras un escaneo no lo pierde.
+    private(set) var filter: AssetFilter = .all
+    private(set) var searchQuery: String = ""
+    /// Fuerza a redibujar las celdas aunque los assets sean los mismos.
+    private(set) var reloadToken = 0
     var cellSize: CGFloat = 200
     var sortMode: AssetSortMode = .importedNewest
     var typeFilter: AssetTypeFilter = .all
@@ -80,14 +84,7 @@ final class GridViewModel {
         }
 
         do {
-            let result: [Asset]
-            if !searchQuery.isEmpty {
-                result = try await assetRepo.search(query: searchQuery, rootPath: filterRootPath)
-            } else if let rootPath = filterRootPath {
-                result = try await assetRepo.findByRoot(rootPath)
-            } else {
-                result = try await assetRepo.findAll(excludeDeleted: true)
-            }
+            let result = try await assetRepo.find(filter: filter, query: searchQuery)
             let total = try await assetRepo.totalCount()
             // Descartar si una carga más nueva ya arrancó.
             guard generation == loadGeneration else { return }
@@ -98,28 +95,9 @@ final class GridViewModel {
         }
     }
 
-    func filterByRoot(_ rootPath: String?) async {
-        filterRootPath = rootPath
+    func apply(_ filter: AssetFilter) async {
+        self.filter = filter
         await load()
-    }
-
-    func filterByAssetIds(_ ids: [Int64]) async {
-        loadGeneration += 1
-        let generation = loadGeneration
-        isLoading = true
-        defer {
-            if generation == loadGeneration { isLoading = false }
-        }
-        do {
-            let result = try await assetRepo.findByIds(ids)
-            let total = try await assetRepo.totalCount()
-            // Descartar si una carga más nueva ya arrancó.
-            guard generation == loadGeneration else { return }
-            assets = applyDisplayOptions(to: result)
-            totalCount = total
-        } catch {
-            Logger.ui.error("Error filtrando por ids: \(error)")
-        }
     }
 
     func search(_ query: String) async {
@@ -129,6 +107,7 @@ final class GridViewModel {
 
     func refresh() async {
         await load()
+        reloadToken += 1
     }
 
     func setDisplayOptions(sortMode: AssetSortMode, typeFilter: AssetTypeFilter) async {

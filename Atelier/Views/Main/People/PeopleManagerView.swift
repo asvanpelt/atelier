@@ -6,6 +6,11 @@ struct PeopleManagerView: View {
     let visionRepo: VisionRepository
     let assetRepo: AssetRepository
     let thumbnailService: ThumbnailService
+    /// Persona o grupo que hay que mostrar; se vacía al abrirlo.
+    @Binding var target: FaceTarget?
+    /// Cambia cuando las caras se editan en otra vista.
+    var facesVersion = 0
+    var onPersonsChanged: () async -> Void = {}
 
     @State private var persons: [Person] = []
     @State private var faceCounts: [Int64: Int] = [:]
@@ -48,7 +53,14 @@ struct PeopleManagerView: View {
             faceGallery
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .task { await reloadPersons() }
+        .task {
+            openTarget()
+            await reloadPersons()
+        }
+        .onChange(of: target) { _, _ in openTarget() }
+        .onChange(of: facesVersion) { _, _ in
+            Task { await reloadPersons() }
+        }
         .sheet(isPresented: $showRename) { renameSheet }
         .sheet(isPresented: $showMerge) { mergeSheet }
         .sheet(isPresented: $showNewPerson) { newPersonSheet }
@@ -295,20 +307,16 @@ struct PeopleManagerView: View {
             }
 
             Menu {
-                if persons.isEmpty {
-                    Text("No hay personas creadas").foregroundStyle(.secondary)
-                } else {
-                    ForEach(persons, id: \.id) { person in
-                        Button(person.name) {
-                            Task { await assignCluster(entry.clusterId, to: person) }
-                        }
+                ForEach(persons, id: \.id) { person in
+                    Button(person.name) {
+                        Task { await assignCluster(entry.clusterId, to: person) }
                     }
-                    Divider()
-                    Button("Crear nueva persona…") {
-                        assignClusterTarget = entry.clusterId
-                        newPersonForClusterName = ""
-                        showAssignCluster = true
-                    }
+                }
+                if !persons.isEmpty { Divider() }
+                Button("Crear nueva persona…") {
+                    assignClusterTarget = entry.clusterId
+                    newPersonForClusterName = ""
+                    showAssignCluster = true
                 }
             } label: {
                 Label("Asignar cluster", systemImage: "person.crop.circle.badge.plus")
@@ -401,28 +409,6 @@ struct PeopleManagerView: View {
         }
     }
 
-    @ViewBuilder
-    private func facesGrid(emptyTitle: String, emptySymbol: String, emptyDescription: String) -> some View {
-        if isLoadingFaces {
-            Spacer()
-            ProgressView()
-            Spacer()
-        } else if faces.isEmpty {
-            Spacer()
-            ContentUnavailableView(emptyTitle, systemImage: emptySymbol, description: Text(emptyDescription))
-            Spacer()
-        } else {
-            ScrollView {
-                LazyVGrid(columns: columns, spacing: 14) {
-                    ForEach(faces, id: \.id) { face in
-                        faceCell(face)
-                    }
-                }
-                .padding(20)
-            }
-        }
-    }
-
     private var unassignedHeader: some View {
         HStack(spacing: 12) {
             Image(systemName: "person.crop.circle.badge.questionmark")
@@ -431,7 +417,7 @@ struct PeopleManagerView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Sin asignar")
                     .font(.title2.weight(.semibold))
-                Text("\(faces.count) cara\(faces.count == 1 ? "" : "s") detectada\(faces.count == 1 ? "" : "s")")
+                Text("\(unassignedCount) cara\(unassignedCount == 1 ? "" : "s") detectada\(unassignedCount == 1 ? "" : "s")")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
@@ -632,6 +618,22 @@ struct PeopleManagerView: View {
         persons.first { $0.id == selectedPersonId }
     }
 
+    private func openTarget() {
+        guard let target else { return }
+        self.target = nil
+        switch target {
+        case .person(let id):
+            clusterDetailItem = nil
+            selectedPersonId = id
+        case .cluster(let id):
+            selectedPersonId = Self.unassignedSentinel
+            clusterDetailItem = ClusterDetailSheet(id: id, count: 0)
+        case .ungrouped:
+            clusterDetailItem = nil
+            selectedPersonId = Self.unassignedSentinel
+        }
+    }
+
     private func reloadPersons() async {
         do {
             persons = try await personRepo.findAll()
@@ -641,6 +643,7 @@ struct PeopleManagerView: View {
                 counts[id] = try await visionRepo.faceCountFor(personId: id)
             }
             faceCounts = counts
+            await onPersonsChanged()
             unassignedCount = try await visionRepo.unassignedFaceCount()
             if selectedPersonId == nil {
                 selectedPersonId = Self.unassignedSentinel
@@ -662,26 +665,23 @@ struct PeopleManagerView: View {
         defer { isLoadingFaces = false }
         do {
             if id == Self.unassignedSentinel {
-                faces = try await visionRepo.unassignedFaces()
-                // Cargar los clusters detectados con una cara de muestra cada uno.
+                faces = []
                 let summary = try await visionRepo.clusterSummary()
-                var loadedClusters: [(clusterId: Int64, count: Int, sample: FaceObservation)] = []
-                for entry in summary {
-                    if let sample = try await visionRepo.facesInCluster(entry.clusterId).first {
-                        loadedClusters.append((clusterId: entry.clusterId, count: entry.count, sample: sample))
-                    }
-                }
-                clusters = loadedClusters
-                // Caras sin embedding o que no encajan en ningún cluster.
-                soloUnassigned = faces.filter { $0.clusterId == nil }
+                let ungrouped = try await visionRepo.unclusteredFaces()
+                guard id == selectedPersonId else { return }
+                clusters = summary
+                soloUnassigned = ungrouped
                 representativeFace = nil
                 personAssets = []
             } else {
                 let confirmed = try await visionRepo.confirmedFacesFor(personId: id)
+                let assetIds = try await personRepo.assetIdsFor(personId: id)
+                let assets = try await assetRepo.findByIds(assetIds)
+                // La selección pudo cambiar mientras se cargaba.
+                guard id == selectedPersonId else { return }
                 faces = confirmed
                 representativeFace = confirmed.first
-                let assetIds = try await personRepo.assetIdsFor(personId: id)
-                personAssets = try await assetRepo.findByIds(assetIds)
+                personAssets = assets
             }
         } catch {
             Logger.ui.error("Error cargando caras: \(error)")
@@ -747,7 +747,7 @@ struct PeopleManagerView: View {
     private func reassign(face: FaceObservation, to person: Person) async {
         guard let faceId = face.id, let personId = person.id else { return }
         do {
-            try await visionRepo.reassignFace(id: faceId, toPersonId: personId)
+            try await visionRepo.confirmFace(id: faceId, personId: personId)
             await reloadPersons()
         } catch {
             Logger.ui.error("Error reasignando cara: \(error)")
@@ -787,7 +787,7 @@ struct PeopleManagerView: View {
         do {
             let created = try await personRepo.insert(Person(id: nil, name: trimmed, namespace: nil, notes: nil, createdAt: Date()))
             if let personId = created.id {
-                try await visionRepo.reassignFace(id: faceId, toPersonId: personId)
+                try await visionRepo.confirmFace(id: faceId, personId: personId)
             }
             showAssignFace = false
             assignFaceTarget = nil

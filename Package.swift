@@ -17,16 +17,22 @@ let package = Package(
             path: "Atelier",
             exclude: [
                 "Info.plist",
-                "Resources/Models/README.md",
             ],
             resources: [
                 .process("Resources/logo.png"),
                 .process("Resources/logo_trans.png"),
-                .copy("Resources/Models/AdaFace_IR18.mlpackage"),
+                // La carpeta entera: si se declara el .mlpackage, el build system
+                // intenta generar código para él y falla.
+                .copy("Resources/Models"),
             ],
             linkerSettings: [
                 .linkedFramework("AVKit"),
             ]
+        ),
+        .testTarget(
+            name: "AtelierTests",
+            dependencies: ["Atelier"],
+            path: "Tests/AtelierTests"
         ),
     ]
 )

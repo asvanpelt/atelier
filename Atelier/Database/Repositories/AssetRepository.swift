@@ -1,6 +1,14 @@
 import Foundation
 import GRDB
 
+enum AssetFilter: Equatable, Sendable {
+    case all
+    case root(String)
+    case tag(Int64)
+    case person(Int64)
+    case source(String, account: String?)
+}
+
 final class AssetRepository: @unchecked Sendable {
     private let db: Database
 
@@ -40,10 +48,14 @@ final class AssetRepository: @unchecked Sendable {
         }
     }
 
-    func findByHash(_ hash: String) async throws -> Asset? {
+    /// Puede haber varios archivos con el mismo contenido; incluye eliminados.
+    func findAllByHash(_ hash: String) async throws -> [Asset] {
         let pool = try db.pool
         return try await pool.read { db in
-            try Asset.filter(Asset.Columns.fileHash == hash).fetchOne(db)
+            try Asset
+                .filter(Asset.Columns.fileHash == hash)
+                .order(sql: "deleted_at IS NOT NULL, id")
+                .fetchAll(db)
         }
     }
 
@@ -56,12 +68,16 @@ final class AssetRepository: @unchecked Sendable {
 
     func findByIds(_ ids: [Int64]) async throws -> [Asset] {
         guard !ids.isEmpty else { return [] }
+        // json_each evita el límite de variables de SQLite con listas grandes.
+        let json = "[" + ids.map(String.init).joined(separator: ",") + "]"
         let pool = try db.pool
         return try await pool.read { db in
-            try Asset
-                .filter(ids.contains(Asset.Columns.id))
-                .order(Asset.Columns.importedAt.desc)
-                .fetchAll(db)
+            try Asset.fetchAll(db, sql: """
+                SELECT * FROM assets
+                WHERE deleted_at IS NULL
+                  AND id IN (SELECT value FROM json_each(?))
+                ORDER BY imported_at DESC
+                """, arguments: [json])
         }
     }
 
@@ -103,29 +119,33 @@ final class AssetRepository: @unchecked Sendable {
         }
     }
 
-    // Un archivo movido dentro del root ya fue insertado como asset nuevo por
-    // el upsert (clave: file_path). Para conservar tags/personas del original,
-    // se borra esa fila duplicada y se actualiza el path del asset original,
-    // todo en una transacción (file_path es UNIQUE).
-    func resolveMove(of assetId: Int64, to newPath: String, duplicateId: Int64) async throws {
-        let pool = try db.pool
-        try await pool.write { db in
-            try db.execute(sql: "DELETE FROM ocr_fts WHERE asset_id = ?", arguments: [duplicateId])
-            try db.execute(sql: "DELETE FROM assets WHERE id = ?", arguments: [duplicateId])
-            try db.execute(
-                sql: "UPDATE assets SET file_path = ?, deleted_at = NULL WHERE id = ?",
-                arguments: [newPath, assetId]
-            )
-        }
-    }
-
     func updatePath(id: Int64, newPath: String) async throws {
         let pool = try db.pool
         try await pool.write { db in
+            // file_path es UNIQUE: una fila ya eliminada que tuvo esta misma
+            // ruta bloquearía el cambio.
+            if let staleId = try Int64.fetchOne(
+                db,
+                sql: "SELECT id FROM assets WHERE file_path = ? AND id != ? AND deleted_at IS NOT NULL",
+                arguments: [newPath, id]
+            ) {
+                try db.execute(sql: "DELETE FROM ocr_fts WHERE asset_id = ?", arguments: [staleId])
+                try db.execute(sql: "DELETE FROM assets WHERE id = ?", arguments: [staleId])
+            }
             try db.execute(
                 sql: "UPDATE assets SET file_path = ? WHERE id = ?",
                 arguments: [newPath, id]
             )
+        }
+    }
+
+    func revive(id: Int64) async throws {
+        let pool = try db.pool
+        try await pool.write { db in
+            try db.execute(sql: "UPDATE assets SET deleted_at = NULL WHERE id = ?", arguments: [id])
+            // Puede traer embeddings anteriores a M007; con el archivo de
+            // vuelta ya se pueden recalcular.
+            try db.execute(sql: "UPDATE face_observations SET embedding = NULL WHERE asset_id = ?", arguments: [id])
         }
     }
 
@@ -149,13 +169,15 @@ final class AssetRepository: @unchecked Sendable {
         }
     }
 
-    func findByRoot(_ rootPath: String) async throws -> [Asset] {
+    func findByRoot(_ rootPath: String, includeDeleted: Bool = false) async throws -> [Asset] {
         let pool = try db.pool
         return try await pool.read { db in
-            try Asset
+            var request = Asset
                 .filter(Asset.Columns.filePath.like(Self.rootPrefixPattern(rootPath), escape: "\\"))
-                .filter(Asset.Columns.deletedAt == nil)
-                .fetchAll(db)
+            if !includeDeleted {
+                request = request.filter(Asset.Columns.deletedAt == nil)
+            }
+            return try request.fetchAll(db)
         }
     }
 
@@ -243,20 +265,65 @@ final class AssetRepository: @unchecked Sendable {
         }
     }
 
-    func search(query: String, rootPath: String? = nil) async throws -> [Asset] {
-        let pool = try db.pool
-        return try await pool.read { db in
-            var request = Asset
-                .filter(Asset.Columns.deletedAt == nil)
+    /// Assets visibles para un filtro. Cada término de `query` debe aparecer en
+    /// alguna fuente: ruta, texto OCR, clasificación de Vision, tag o persona.
+    func find(filter: AssetFilter, query: String = "") async throws -> [Asset] {
+        var conditions = ["a.deleted_at IS NULL"]
+        var arguments = StatementArguments()
 
-            if let rootPath {
-                request = request.filter(Asset.Columns.filePath.like(Self.rootPrefixPattern(rootPath), escape: "\\"))
+        switch filter {
+        case .all:
+            break
+        case .root(let path):
+            conditions.append("a.file_path LIKE ? ESCAPE '\\'")
+            arguments += [Self.rootPrefixPattern(path)]
+        case .tag(let id):
+            conditions.append("a.id IN (SELECT asset_id FROM asset_tags WHERE tag_id = ?)")
+            arguments += [id]
+        case .person(let id):
+            conditions.append("""
+                a.id IN (SELECT asset_id FROM face_observations
+                         WHERE person_id = ? AND (is_confirmed = 1 OR confidence > 0.65))
+                """)
+            arguments += [id]
+        case .source(let source, let account):
+            conditions.append("a.source = ?")
+            arguments += [source]
+            if let account {
+                conditions.append("a.source_account = ?")
+                arguments += [account]
             }
+        }
 
-            let pattern = "%\(Self.likeEscaped(query))%"
-            request = request.filter(Asset.Columns.filePath.like(pattern, escape: "\\"))
+        for term in query.split(whereSeparator: \.isWhitespace).map(String.init) {
+            let like = "%\(Self.likeEscaped(term))%"
+            var sources = [
+                "a.file_path LIKE ? ESCAPE '\\'",
+                "a.id IN (SELECT asset_id FROM vision_classifications WHERE label LIKE ? ESCAPE '\\')",
+                """
+                a.id IN (SELECT at.asset_id FROM asset_tags at JOIN tags t ON t.id = at.tag_id
+                         WHERE COALESCE(t.namespace || ':', '') || t.value LIKE ? ESCAPE '\\')
+                """,
+                """
+                a.id IN (SELECT f.asset_id FROM face_observations f JOIN persons p ON p.id = f.person_id
+                         WHERE f.is_confirmed = 1 AND p.name LIKE ? ESCAPE '\\')
+                """,
+            ]
+            arguments += [like, like, like, like]
+            // Un término sin letras ni números no genera tokens en FTS5.
+            if term.contains(where: { $0.isLetter || $0.isNumber }) {
+                sources.append("a.id IN (SELECT asset_id FROM ocr_fts WHERE text MATCH ?)")
+                arguments += ["\"" + term.replacingOccurrences(of: "\"", with: "\"\"") + "\"*"]
+            }
+            conditions.append("(" + sources.joined(separator: " OR ") + ")")
+        }
 
-            return try request.order(Asset.Columns.importedAt.desc).fetchAll(db)
+        let sql = "SELECT a.* FROM assets a WHERE "
+            + conditions.joined(separator: " AND ")
+            + " ORDER BY a.imported_at DESC"
+        let pool = try db.pool
+        return try await pool.read { [arguments] db in
+            try Asset.fetchAll(db, sql: sql, arguments: arguments)
         }
     }
 

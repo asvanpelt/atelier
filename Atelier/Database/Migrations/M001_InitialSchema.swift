@@ -34,7 +34,6 @@ enum M001_InitialSchema {
                 bookmark_data BLOB NOT NULL,
                 label TEXT,
                 is_external BOOLEAN DEFAULT 0,
-                storage_kind TEXT NOT NULL DEFAULT 'local',
                 last_scan_at INTEGER,
                 enabled BOOLEAN DEFAULT 1
             )

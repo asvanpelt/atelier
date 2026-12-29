@@ -1,7 +1,8 @@
 import Foundation
 import GRDB
 
-final class Database {
+// El pool solo se asigna en setup(), antes de compartir la instancia.
+final class Database: @unchecked Sendable {
     private var dbPool: DatabasePool?
 
     var pool: DatabasePool {
@@ -27,7 +28,12 @@ final class Database {
         try fileManager.createDirectory(at: AppConstants.backupsDir, withIntermediateDirectories: true)
         try fileManager.createDirectory(at: AppConstants.cachesDir, withIntermediateDirectories: true)
 
-        let dbURL = AppConstants.databaseURL
+        try setup(at: AppConstants.databaseURL, backupsDir: AppConstants.backupsDir)
+    }
+
+    func setup(at dbURL: URL, backupsDir: URL) throws {
+        let isExisting = FileManager.default.fileExists(atPath: dbURL.path)
+
         // prepareDatabase corre en cada conexión del pool (writer y readers);
         // estos PRAGMAs son por-conexión y no servirían aplicados solo al writer.
         // WAL y foreign_keys ya los garantiza GRDB para DatabasePool.
@@ -40,6 +46,26 @@ final class Database {
         }
         let pool = try DatabasePool(path: dbURL.path, configuration: config)
 
+        let migrator = Self.makeMigrator()
+        if isExisting, try pool.read({ try !migrator.hasCompletedMigrations($0) }) {
+            try Self.backup(pool, to: backupsDir)
+        }
+        try migrator.migrate(pool)
+        try M002_VectorTables.ensureVectorTables(pool)
+        self.dbPool = pool
+    }
+
+    private static func backup(_ pool: DatabasePool, to directory: URL) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let url = directory.appendingPathComponent("pre-migracion-\(formatter.string(from: Date())).db")
+        try pool.backup(to: DatabaseQueue(path: url.path))
+        Logger.database.info("Backup previo a la migración: \(url.path)")
+    }
+
+    static func makeMigrator() -> DatabaseMigrator {
         var migrator = DatabaseMigrator()
         migrator.registerMigration("M001_InitialSchema") { db in
             try M001_InitialSchema.migrate(db)
@@ -59,9 +85,12 @@ final class Database {
         migrator.registerMigration("M006_LibraryRootStorageKind") { db in
             try M006_LibraryRootStorageKind.migrate(db)
         }
-
-        try migrator.migrate(pool)
-        try M002_VectorTables.ensureVectorTables(pool)
-        self.dbPool = pool
+        migrator.registerMigration("M007_FaceEmbeddingReset") { db in
+            try M007_FaceEmbeddingReset.migrate(db)
+        }
+        migrator.registerMigration("M008_FaceEmbeddingVersion") { db in
+            try M008_FaceEmbeddingVersion.migrate(db)
+        }
+        return migrator
     }
 }
