@@ -1,10 +1,16 @@
 import Foundation
 import Vision
 import AppKit
+@preconcurrency import CoreML
+import CoreVideo
 
 actor VisionService {
 
     private static let maxPixelSize: CGFloat = 2048
+    private static let faceEmbeddingDimension = 512
+    private static let faceEmbeddingInputSize = 112
+
+    private var faceEmbeddingModel: MLModel?
 
     struct OCRResult {
         let text: String
@@ -123,7 +129,7 @@ actor VisionService {
 
     func runFaceEmbedding(url: URL, bbox: (x: Double, y: Double, w: Double, h: Double)) async throws -> Data? {
         guard let image = loadCGImage(from: url) else { return nil }
-        let pad = 0.15
+        let pad = 0.25
         let cx = bbox.x + bbox.w / 2
         let cy = bbox.y + bbox.h / 2
         let side = max(bbox.w, bbox.h) * (1 + pad)
@@ -140,14 +146,19 @@ actor VisionService {
         )
         guard let cropped = image.cropping(to: cropRect) else { return nil }
 
-        let request = VNGenerateImageFeaturePrintRequest()
-        request.imageCropAndScaleOption = .centerCrop
+        let pixelBuffer = try makePixelBuffer(from: cropped, size: Self.faceEmbeddingInputSize)
+        let model = try loadFaceEmbeddingModel()
+        let input = try MLDictionaryFeatureProvider(dictionary: [
+            "face_image": MLFeatureValue(pixelBuffer: pixelBuffer)
+        ])
+        let output = try await model.prediction(from: input)
 
-        let handler = VNImageRequestHandler(cgImage: cropped, options: [:])
-        try handler.perform([request])
-
-        guard let obs = request.results?.first else { return nil }
-        return try NSKeyedArchiver.archivedData(withRootObject: obs, requiringSecureCoding: true)
+        guard let embedding = output.featureValue(for: "embedding")?.multiArrayValue else {
+            return nil
+        }
+        let floats = normalizedFloats(from: embedding)
+        guard floats.count == Self.faceEmbeddingDimension else { return nil }
+        return floats.withUnsafeBufferPointer { Data(buffer: $0) }
     }
 
     nonisolated static func decodeFeaturePrint(_ data: Data) -> VNFeaturePrintObservation? {
@@ -155,6 +166,10 @@ actor VisionService {
     }
 
     nonisolated static func distance(_ a: Data, _ b: Data) -> Float? {
+        if let va = decodeFloatEmbedding(a), let vb = decodeFloatEmbedding(b), va.count == vb.count {
+            return cosineDistance(va, vb)
+        }
+
         guard let oa = decodeFeaturePrint(a), let ob = decodeFeaturePrint(b) else { return nil }
         var dist: Float = 0
         do {
@@ -163,6 +178,128 @@ actor VisionService {
         } catch {
             return nil
         }
+    }
+
+    nonisolated static func isFaceEmbeddingData(_ data: Data?) -> Bool {
+        data?.count == faceEmbeddingDimension * MemoryLayout<Float>.size
+    }
+
+    nonisolated static func decodeFloatEmbedding(_ data: Data) -> [Float]? {
+        guard isFaceEmbeddingData(data) else { return nil }
+        return data.withUnsafeBytes { rawBuffer in
+            guard let baseAddress = rawBuffer.bindMemory(to: Float.self).baseAddress else {
+                return nil
+            }
+            return Array(UnsafeBufferPointer(start: baseAddress, count: faceEmbeddingDimension))
+        }
+    }
+
+    nonisolated private static func cosineDistance(_ a: [Float], _ b: [Float]) -> Float? {
+        guard a.count == b.count, !a.isEmpty else { return nil }
+        var dot: Float = 0
+        var normA: Float = 0
+        var normB: Float = 0
+        for idx in a.indices {
+            dot += a[idx] * b[idx]
+            normA += a[idx] * a[idx]
+            normB += b[idx] * b[idx]
+        }
+        guard normA > 0, normB > 0 else { return nil }
+        return 1 - dot / (sqrt(normA) * sqrt(normB))
+    }
+
+    private func loadFaceEmbeddingModel() throws -> MLModel {
+        if let faceEmbeddingModel {
+            return faceEmbeddingModel
+        }
+
+        let configuration = MLModelConfiguration()
+        configuration.computeUnits = .all
+
+        let fileManager = FileManager.default
+        let appSupport = try fileManager.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        )
+        let modelCacheDirectory = appSupport
+            .appendingPathComponent("Atelier", isDirectory: true)
+            .appendingPathComponent("CompiledModels", isDirectory: true)
+        try fileManager.createDirectory(at: modelCacheDirectory, withIntermediateDirectories: true)
+
+        let compiledURL = modelCacheDirectory.appendingPathComponent("AdaFace_IR18.mlmodelc", isDirectory: true)
+        if fileManager.fileExists(atPath: compiledURL.path),
+           let model = try? MLModel(contentsOf: compiledURL, configuration: configuration) {
+            faceEmbeddingModel = model
+            return model
+        }
+
+        if fileManager.fileExists(atPath: compiledURL.path) {
+            try fileManager.removeItem(at: compiledURL)
+        }
+
+        guard let packageURL = Bundle.module.url(
+            forResource: "AdaFace_IR18",
+            withExtension: "mlpackage"
+        ) else {
+            throw VisionError.faceEmbeddingModelMissing
+        }
+
+        let temporaryCompiledURL = try MLModel.compileModel(at: packageURL)
+        try fileManager.copyItem(at: temporaryCompiledURL, to: compiledURL)
+        let model = try MLModel(contentsOf: compiledURL, configuration: configuration)
+        faceEmbeddingModel = model
+        return model
+    }
+
+    private func makePixelBuffer(from image: CGImage, size: Int) throws -> CVPixelBuffer {
+        var pixelBuffer: CVPixelBuffer?
+        let attributes: [CFString: Any] = [
+            kCVPixelBufferCGImageCompatibilityKey: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey: true,
+            kCVPixelBufferMetalCompatibilityKey: true
+        ]
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            size,
+            size,
+            kCVPixelFormatType_32BGRA,
+            attributes as CFDictionary,
+            &pixelBuffer
+        )
+        guard status == kCVReturnSuccess, let pixelBuffer else {
+            throw VisionError.pixelBufferCreationFailed
+        }
+
+        CVPixelBufferLockBaseAddress(pixelBuffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
+
+        guard let context = CGContext(
+            data: CVPixelBufferGetBaseAddress(pixelBuffer),
+            width: size,
+            height: size,
+            bitsPerComponent: 8,
+            bytesPerRow: CVPixelBufferGetBytesPerRow(pixelBuffer),
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        ) else {
+            throw VisionError.pixelBufferCreationFailed
+        }
+
+        context.interpolationQuality = .high
+        context.draw(image, in: CGRect(x: 0, y: 0, width: size, height: size))
+        return pixelBuffer
+    }
+
+    private func normalizedFloats(from array: MLMultiArray) -> [Float] {
+        var values = (0..<array.count).map { Float(truncating: array[$0]) }
+        let norm = sqrt(values.reduce(Float(0)) { $0 + $1 * $1 })
+        guard norm > 0 else { return values }
+        for idx in values.indices {
+            values[idx] /= norm
+        }
+        return values
     }
 
     private func loadCGImage(from url: URL) -> CGImage? {
@@ -183,4 +320,6 @@ actor VisionService {
 enum VisionError: Error {
     case invalidImage
     case processingFailed
+    case faceEmbeddingModelMissing
+    case pixelBufferCreationFailed
 }

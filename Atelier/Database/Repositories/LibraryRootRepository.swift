@@ -60,6 +60,16 @@ final class LibraryRootRepository: @unchecked Sendable {
         }
     }
 
+    func updateStorageKind(id: Int64, storageKind: LibraryRootStorageKind, isExternal: Bool) async throws {
+        let pool = try db.pool
+        try await pool.write { db in
+            try db.execute(
+                sql: "UPDATE library_roots SET storage_kind = ?, is_external = ? WHERE id = ?",
+                arguments: [storageKind.rawValue, isExternal, id]
+            )
+        }
+    }
+
     func setEnabled(id: Int64, enabled: Bool) async throws {
         let pool = try db.pool
         try await pool.write { db in

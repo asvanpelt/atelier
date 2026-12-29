@@ -27,6 +27,8 @@ Atelier/Resources/Models/*.mlpackage
 Atelier/Resources/Models/*.bin
 Atelier/Resources/Models/*.safetensors
 !Atelier/Resources/Models/README.md
+!Atelier/Resources/Models/AdaFace_IR18.mlpackage/
+!Atelier/Resources/Models/AdaFace_IR18.mlpackage/**
 
 # App data
 *.db

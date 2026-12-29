@@ -2,19 +2,23 @@ import Foundation
 
 final class FileWatcher: @unchecked Sendable {
     private var pollingTask: Task<Void, Never>?
-    private var watchedURLs: [URL] = []
+    private var watchedRoots: [LibraryRoot] = []
     private var lastCheck: [URL: Date] = [:]
-    var onChange: (([URL]) -> Void)?
+    private var lastRootScan: [Int64: Date] = [:]
+    var onChange: (([LibraryRoot]) -> Void)?
     let scanInterval: TimeInterval
+    let networkScanInterval: TimeInterval
 
-    init(scanInterval: TimeInterval = 30) {
+    init(scanInterval: TimeInterval = 30, networkScanInterval: TimeInterval = 300) {
         self.scanInterval = scanInterval
+        self.networkScanInterval = networkScanInterval
     }
 
-    func watch(urls: [URL]) {
+    func watch(roots: [LibraryRoot]) {
         stop()
-        watchedURLs = urls
+        watchedRoots = roots
         lastCheck = [:]
+        lastRootScan = [:]
 
         // La enumeración recursiva corre fuera del main thread (con
         // bibliotecas grandes congelaba la UI cada ciclo); el callback
@@ -36,7 +40,7 @@ final class FileWatcher: @unchecked Sendable {
     func stop() {
         pollingTask?.cancel()
         pollingTask = nil
-        watchedURLs = []
+        watchedRoots = []
     }
 
     func triggerScan() {
@@ -44,14 +48,34 @@ final class FileWatcher: @unchecked Sendable {
     }
 
     private func checkForChanges(notify: Bool) {
-        let fsItems = watchedURLs.flatMap { root in
-            allMediaFiles(in: root)
+        let now = Date()
+        var changedRoots: [LibraryRoot] = []
+
+        for root in watchedRoots where isDueForScan(root, now: now) {
+            let fsItems = allMediaFiles(in: root.url)
+            if !fsItems.isEmpty {
+                changedRoots.append(root)
+            }
+            if let id = root.id {
+                lastRootScan[id] = now
+            }
         }
 
-        guard notify, !fsItems.isEmpty, let onChange else { return }
+        guard notify, !changedRoots.isEmpty, let onChange else { return }
         Task { @MainActor in
-            onChange(fsItems)
+            onChange(changedRoots)
         }
+    }
+
+    private func isDueForScan(_ root: LibraryRoot, now: Date) -> Bool {
+        guard let id = root.id else { return true }
+        guard let lastScan = lastRootScan[id] else { return true }
+
+        let interval = root.storageKind.isNetworkMounted
+            ? max(scanInterval, networkScanInterval)
+            : scanInterval
+
+        return now.timeIntervalSince(lastScan) >= interval
     }
 
     private func allMediaFiles(in directory: URL) -> [URL] {
@@ -64,7 +88,8 @@ final class FileWatcher: @unchecked Sendable {
         var files: [URL] = []
 
         for case let fileURL as URL in enumerator {
-            guard fileURL.isImage || fileURL.isVideo else { continue }
+            let filename = fileURL.lastPathComponent
+            guard !filename.hasPrefix("._"), fileURL.isImage || fileURL.isVideo else { continue }
 
             let lastMod: Date? = lastCheck[fileURL]
             let currentMod = (try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate

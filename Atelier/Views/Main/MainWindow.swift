@@ -41,6 +41,8 @@ struct MainWindow: View {
     @State private var selectedItem: SidebarItem?
     @State private var searchText = ""
     @AppStorage("gridCellSize") private var cellSize: Double = 200
+    @AppStorage("assetSortMode") private var assetSortModeRaw = AssetSortMode.importedNewest.rawValue
+    @AppStorage("assetTypeFilter") private var assetTypeFilterRaw = AssetTypeFilter.all.rawValue
     @State private var showInspector = false
     @State private var inspectedAsset: Asset?
     @State private var showWelcome = false
@@ -53,6 +55,8 @@ struct MainWindow: View {
     @State private var newPersonName = ""
     @State private var isAnalyzing = false
     @State private var analyzeProgress = ""
+    @State private var isGeneratingVideoThumbnails = false
+    @State private var videoThumbnailProgress = ""
     @State private var thumbnailsBlurred = true
     @State private var showTagsManager = false
     @Environment(\.openWindow) private var openWindow
@@ -204,8 +208,11 @@ struct MainWindow: View {
                     await gridVM.search(newValue)
                 }
             }
-            .onChange(of: thumbnailsBlurred) { _, newValue in
-                if !newValue { showInspector = false }
+            .onChange(of: assetSortModeRaw) { _, _ in
+                Task { await applyGridDisplayOptions() }
+            }
+            .onChange(of: assetTypeFilterRaw) { _, _ in
+                Task { await applyGridDisplayOptions() }
             }
             .toolbar {
                 ToolbarItemGroup(placement: .primaryAction) {
@@ -218,6 +225,12 @@ struct MainWindow: View {
                         Label("Escanear", systemImage: "arrow.triangle.2.circlepath")
                     }
                     .disabled(isScanning || libraryRoots.isEmpty)
+
+                    Button(action: { Task { await generateVideoThumbnails() } }) {
+                        Label("Thumbnails de video", systemImage: "film.stack")
+                    }
+                    .disabled(isScanning || isGeneratingVideoThumbnails || gridVM.assets.isEmpty)
+                    .help("Generar thumbnails de videos para la vista actual")
 
                     Button(action: { Task { await analyzeWithVision() } }) {
                         Label("Analizar Vision", systemImage: "eye")
@@ -236,6 +249,12 @@ struct MainWindow: View {
                     .disabled(isDetectingSources || gridVM.assets.isEmpty)
                     .help("Detectar origen y cuenta a partir del nombre de archivo")
 
+                    Button(action: { Task { await reclusterFaces() } }) {
+                        Label("Reagrupar caras", systemImage: "person.3.sequence.fill")
+                    }
+                    .disabled(isClustering)
+                    .help("Calcular embeddings pendientes y agrupar rostros sin asignar")
+
                     Button(action: { openWindow(id: "organize") }) {
                         Label("Organizar", systemImage: "folder.badge.gearshape")
                     }
@@ -250,6 +269,33 @@ struct MainWindow: View {
                         Label("Blur", systemImage: thumbnailsBlurred ? "eye.slash.fill" : "eye.fill")
                     }
                     .help(thumbnailsBlurred ? "Mostrar miniaturas" : "Ocultar miniaturas")
+                }
+
+                ToolbarItem(placement: .automatic) {
+                    Menu {
+                        Picker("Orden", selection: $assetSortModeRaw) {
+                            ForEach(AssetSortMode.allCases) { mode in
+                                Text(mode.label).tag(mode.rawValue)
+                            }
+                        }
+                    } label: {
+                        Label("Orden", systemImage: "arrow.up.arrow.down")
+                    }
+                    .help("Ordenar por fecha")
+                }
+
+                ToolbarItem(placement: .automatic) {
+                    Menu {
+                        Picker("Tipo", selection: $assetTypeFilterRaw) {
+                            ForEach(AssetTypeFilter.allCases) { filter in
+                                Label(filter.label, systemImage: filter.systemImage)
+                                    .tag(filter.rawValue)
+                            }
+                        }
+                    } label: {
+                        Label(currentTypeFilter.label, systemImage: currentTypeFilter.systemImage)
+                    }
+                    .help("Filtrar por tipo de archivo")
                 }
 
                 ToolbarItem(placement: .automatic) {
@@ -268,9 +314,14 @@ struct MainWindow: View {
                 ToolbarItem(placement: .navigation) {
                     if isScanning {
                         HStack(spacing: 6) {
-                            ProgressView(value: Double(scanCurrent), total: Double(max(1, scanTotal)))
-                                .frame(width: 80)
-                            Text("\(scanCurrent)/\(scanTotal)")
+                            if scanTotal > 0 {
+                                ProgressView(value: Double(scanCurrent), total: Double(scanTotal))
+                                    .frame(width: 80)
+                            } else {
+                                ProgressView()
+                                    .controlSize(.small)
+                            }
+                            Text(scanTotal > 0 ? "\(scanCurrent)/\(scanTotal)" : "\(scanCurrent) encontrados")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -282,11 +333,27 @@ struct MainWindow: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
+                    } else if isGeneratingVideoThumbnails {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text(videoThumbnailProgress)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     } else if isDetectingSources {
                         HStack(spacing: 6) {
                             ProgressView()
                                 .controlSize(.small)
                             Text(sourceDetectProgress)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else if isClustering {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text(clusterProgress)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -299,6 +366,7 @@ struct MainWindow: View {
             }
             .task {
                 await loadRoots()
+                await applyGridDisplayOptions(reload: false)
                 await gridVM.load()
                 await loadTagsAndPersons()
                 await loadSourceSummary()
@@ -340,7 +408,7 @@ struct MainWindow: View {
 
             Section("Carpetas") {
                 ForEach(libraryRoots, id: \.id) { root in
-                    Label(root.label ?? root.url.lastPathComponent, systemImage: root.exists ? "folder" : "folder.badge.questionmark")
+                    Label(root.label ?? root.url.lastPathComponent, systemImage: iconName(for: root))
                         .tag(SidebarItem.root(root.id ?? 0))
                         .contextMenu {
                             Button("Mostrar en Finder") {
@@ -500,9 +568,12 @@ struct MainWindow: View {
                 cellSize: CGFloat(cellSize),
                 isBlurred: thumbnailsBlurred,
                 onSelect: { asset in
-                    guard thumbnailsBlurred else { return }
-                    inspectedAsset = asset
-                    showInspector = true
+                    if thumbnailsBlurred || showInspector {
+                        showInfo(for: asset)
+                    }
+                },
+                onShowInfo: { asset in
+                    showInfo(for: asset)
                 },
                 onDoubleClick: { asset in
                     if let idx = gridVM.assets.firstIndex(where: { $0.id == asset.id }) {
@@ -551,6 +622,28 @@ struct MainWindow: View {
 
     // MARK: - Actions
 
+    private var currentSortMode: AssetSortMode {
+        AssetSortMode(rawValue: assetSortModeRaw) ?? .importedNewest
+    }
+
+    private var currentTypeFilter: AssetTypeFilter {
+        AssetTypeFilter(rawValue: assetTypeFilterRaw) ?? .all
+    }
+
+    private func applyGridDisplayOptions(reload: Bool = true) async {
+        if reload {
+            await gridVM.setDisplayOptions(sortMode: currentSortMode, typeFilter: currentTypeFilter)
+        } else {
+            gridVM.sortMode = currentSortMode
+            gridVM.typeFilter = currentTypeFilter
+        }
+    }
+
+    private func showInfo(for asset: Asset) {
+        inspectedAsset = asset
+        showInspector = true
+    }
+
     private func addFolder() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
@@ -595,6 +688,7 @@ struct MainWindow: View {
         for root in libraryRoots {
             await indexingService.scanRoot(root)
         }
+        await libraryService.pruneUnavailableAssets()
 
         indexingService.onProgress = nil
         isScanning = false
@@ -649,6 +743,68 @@ struct MainWindow: View {
         analyzeProgress = ""
         isAnalyzing = false
         resetCursor()
+        await loadTagsAndPersons()
+    }
+
+    private func generateVideoThumbnails() async {
+        guard !isGeneratingVideoThumbnails else { return }
+        let videos = gridVM.assets.filter { $0.mediaType == .video && $0.exists }
+        guard !videos.isEmpty else { return }
+
+        isGeneratingVideoThumbnails = true
+        defer {
+            isGeneratingVideoThumbnails = false
+            videoThumbnailProgress = ""
+            resetCursor()
+        }
+
+        var generated = 0
+        var skipped = 0
+        let total = videos.count
+
+        for (index, asset) in videos.enumerated() {
+            videoThumbnailProgress = "Videos \(index + 1)/\(total)…"
+
+            if await thumbnailService.hasThumbnail(for: asset) {
+                skipped += 1
+                continue
+            }
+
+            do {
+                try await thumbnailService.generate(for: asset)
+                generated += 1
+            } catch {
+                Logger.ui.error("Error generando thumbnail de video \(asset.filePath): \(error)")
+            }
+        }
+
+        Logger.ui.info("Thumbnails de video completados: \(generated) generados, \(skipped) ya existían")
+        await gridVM.refresh()
+    }
+
+    private func reclusterFaces() async {
+        guard !isClustering else { return }
+        isClustering = true
+        clusterProgress = "Preparando caras..."
+        defer {
+            isClustering = false
+            clusterProgress = ""
+            resetCursor()
+        }
+
+        await clusteringService.backfillEmbeddings { progress in
+            Task { @MainActor in
+                clusterProgress = "\(progress.stage) \(progress.current)/\(progress.total)"
+            }
+        }
+
+        let result = await clusteringService.reclusterAll { progress in
+            Task { @MainActor in
+                clusterProgress = "\(progress.stage) \(progress.current)/\(progress.total)"
+            }
+        }
+
+        Logger.ui.info("Reagrupación de caras completada: \(result.clusters) clusters, \(result.autoAssigned) autoasignadas")
         await loadTagsAndPersons()
     }
 
@@ -748,17 +904,28 @@ struct MainWindow: View {
     // MARK: - FileWatcher
 
     private func startFileWatcher() {
-        let urls = libraryRoots.map(\.url)
-        guard !urls.isEmpty else { return }
+        guard !libraryRoots.isEmpty else { return }
 
-        fileWatcher.onChange = { [indexingService, gridVM] _ in
+        fileWatcher.onChange = { [indexingService, gridVM] changedRoots in
             Task {
-                for root in libraryService.roots {
+                for root in changedRoots {
                     await indexingService.scanRoot(root)
                 }
                 await gridVM.refresh()
             }
         }
-        fileWatcher.watch(urls: urls)
+        fileWatcher.watch(roots: libraryRoots)
+    }
+
+    private func iconName(for root: LibraryRoot) -> String {
+        guard root.exists else { return "folder.badge.questionmark" }
+        switch root.storageKind {
+        case .networkMounted:
+            return "network"
+        case .external:
+            return "externaldrive"
+        case .local:
+            return "folder"
+        }
     }
 }

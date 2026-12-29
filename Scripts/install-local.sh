@@ -62,7 +62,15 @@ done
 # Quitar quarantine y firmar ad-hoc
 xattr -dr com.apple.quarantine "$DEST_APP" 2>/dev/null || true
 echo "🔏 Firmando ad-hoc…"
-codesign --force --deep --sign - "$DEST_APP"
+codesign --force --sign - "$DEST_APP/Contents/MacOS/${APP_NAME}"
+
+# El accessor de recursos generado por SwiftPM para ejecutables busca primero
+# el bundle en Bundle.main.bundleURL/Atelier_Atelier.bundle. En un .app local
+# eso es la raíz del contenedor, pero codesign no acepta sellar contenido ahí;
+# se copia después de firmar el ejecutable.
+if [ -d "$RESOURCE_BUNDLE" ]; then
+    cp -R "$RESOURCE_BUNDLE" "$DEST_APP/"
+fi
 
 # Re-registrar en Launch Services + Spotlight
 echo "🔄 Refrescando Launch Services / Spotlight…"

@@ -15,6 +15,7 @@ final class AssetCell: NSCollectionViewItem {
 
     var onShowInFinder: ((Asset) -> Void)?
     var onOpenWith: ((Asset) -> Void)?
+    var onShowInfo: ((Asset) -> Void)?
     var onDoubleClick: ((Asset) -> Void)?
     var isBlurred = true
 
@@ -108,7 +109,7 @@ final class AssetCell: NSCollectionViewItem {
 
         let hashPrefix = String(asset.fileHash.prefix(8))
         let thumbPath = AppConstants.thumbnailsDir
-            .appendingPathComponent("400")
+            .appendingPathComponent("\(ThumbnailService.gridSize)")
             .appendingPathComponent(hashPrefix)
             .appendingPathComponent("\(asset.id ?? 0).jpg")
 
@@ -186,6 +187,13 @@ final class AssetCell: NSCollectionViewItem {
 
         let menu = NSMenu()
 
+        let infoItem = NSMenuItem(title: "Mostrar info", action: #selector(showInfoAction), keyEquivalent: "i")
+        infoItem.target = self
+        infoItem.image = NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil)
+        menu.addItem(infoItem)
+
+        menu.addItem(.separator())
+
         let showItem = NSMenuItem(title: "Mostrar en Finder", action: #selector(showInFinderAction), keyEquivalent: "")
         showItem.target = self
         showItem.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil)
@@ -217,6 +225,11 @@ final class AssetCell: NSCollectionViewItem {
         }
 
         NSMenu.popUpContextMenu(menu, with: event, for: view)
+    }
+
+    @objc private func showInfoAction() {
+        guard let asset = currentAsset else { return }
+        onShowInfo?(asset)
     }
 
     @objc private func showInFinderAction() {

@@ -79,7 +79,8 @@ struct AtelierApp: App {
         let libraryService = LibraryService(
             rootRepo: rootRepo,
             assetRepo: assetRepo,
-            bookmarkManager: bookmarkManager
+            bookmarkManager: bookmarkManager,
+            thumbnailService: thumbnailService
         )
         self.libraryService = libraryService
 

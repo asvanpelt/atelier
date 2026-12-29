@@ -15,8 +15,15 @@ let package = Package(
                 .product(name: "GRDB", package: "GRDB.swift"),
             ],
             path: "Atelier",
-            exclude: ["Info.plist"],
-            resources: [.process("Resources")],
+            exclude: [
+                "Info.plist",
+                "Resources/Models/README.md",
+            ],
+            resources: [
+                .process("Resources/logo.png"),
+                .process("Resources/logo_trans.png"),
+                .copy("Resources/Models/AdaFace_IR18.mlpackage"),
+            ],
             linkerSettings: [
                 .linkedFramework("AVKit"),
             ]

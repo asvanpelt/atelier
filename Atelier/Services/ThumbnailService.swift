@@ -6,10 +6,14 @@ import UniformTypeIdentifiers
 
 actor ThumbnailService {
     private let cacheDir: URL
-    private let sizes = [200, 400, 800]
+    static let gridSize = 320
+    static let previewSize = 160
+
+    private let sizes = [ThumbnailService.previewSize, ThumbnailService.gridSize]
 
     init() {
         self.cacheDir = AppConstants.thumbnailsDir
+        Self.removeObsoleteThumbnailDirectories(in: cacheDir, keeping: Set(sizes.map(String.init)))
         for size in sizes {
             try? FileManager.default.createDirectory(
                 at: cacheDir.appendingPathComponent("\(size)", isDirectory: true),
@@ -49,6 +53,11 @@ actor ThumbnailService {
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
+    func hasThumbnail(for asset: Asset, size: Int = ThumbnailService.gridSize) -> Bool {
+        let url = cachePath(for: asset, size: size)
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+
     func generateSingle(for asset: Asset, size: Int) async throws -> URL? {
         let destURL = cachePath(for: asset, size: size)
         if FileManager.default.fileExists(atPath: destURL.path) {
@@ -62,6 +71,13 @@ actor ThumbnailService {
         }
 
         return FileManager.default.fileExists(atPath: destURL.path) ? destURL : nil
+    }
+
+    func removeThumbnails(for asset: Asset) {
+        for size in sizes {
+            let url = cachePath(for: asset, size: size)
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     private func cachePath(for asset: Asset, size: Int) -> URL {
@@ -94,7 +110,7 @@ actor ThumbnailService {
         let rep = NSBitmapImageRep(cgImage: cgImage)
         rep.size = NSSize(width: cgImage.width, height: cgImage.height)
 
-        guard let data = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.85]) else {
+        guard let data = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.72]) else {
             throw ThumbnailError.encodingFailed
         }
 
@@ -116,11 +132,25 @@ actor ThumbnailService {
         let rep = NSBitmapImageRep(cgImage: cgImage)
         rep.size = NSSize(width: cgImage.width, height: cgImage.height)
 
-        guard let data = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.85]) else {
+        guard let data = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.72]) else {
             throw ThumbnailError.encodingFailed
         }
 
         try data.write(to: destination)
+    }
+
+    private nonisolated static func removeObsoleteThumbnailDirectories(in cacheDir: URL, keeping allowedNames: Set<String>) {
+        guard let children = try? FileManager.default.contentsOfDirectory(
+            at: cacheDir,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+
+        for child in children {
+            let isDirectory = (try? child.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
+            guard isDirectory, !allowedNames.contains(child.lastPathComponent) else { continue }
+            try? FileManager.default.removeItem(at: child)
+        }
     }
 }
 

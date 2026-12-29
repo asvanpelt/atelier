@@ -6,6 +6,7 @@ struct AssetGridView: NSViewRepresentable {
     var cellSize: CGFloat
     var isBlurred: Bool
     var onSelect: ((Asset) -> Void)?
+    var onShowInfo: ((Asset) -> Void)?
     var onDoubleClick: ((Asset) -> Void)?
 
     func makeNSView(context: Context) -> NSScrollView {
@@ -40,6 +41,7 @@ struct AssetGridView: NSViewRepresentable {
 
         coordinator.assets = assets
         coordinator.onSelect = onSelect
+        coordinator.onShowInfo = onShowInfo
         coordinator.onDoubleClick = onDoubleClick
         coordinator.isBlurred = isBlurred
 
@@ -67,7 +69,7 @@ struct AssetGridView: NSViewRepresentable {
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(assets: assets, onSelect: onSelect, onDoubleClick: onDoubleClick, isBlurred: isBlurred, cellSize: cellSize)
+        Coordinator(assets: assets, onSelect: onSelect, onShowInfo: onShowInfo, onDoubleClick: onDoubleClick, isBlurred: isBlurred, cellSize: cellSize)
     }
 
     private func createLayout(size: CGFloat) -> MasonryCollectionViewLayout {
@@ -81,14 +83,16 @@ struct AssetGridView: NSViewRepresentable {
     final class Coordinator: NSObject, NSCollectionViewDataSource, NSCollectionViewDelegate {
         var assets: [Asset]
         var onSelect: ((Asset) -> Void)?
+        var onShowInfo: ((Asset) -> Void)?
         var onDoubleClick: ((Asset) -> Void)?
         var isBlurred: Bool
         var currentCellSize: CGFloat
         weak var collectionView: NSCollectionView?
 
-        init(assets: [Asset], onSelect: ((Asset) -> Void)?, onDoubleClick: ((Asset) -> Void)?, isBlurred: Bool, cellSize: CGFloat) {
+        init(assets: [Asset], onSelect: ((Asset) -> Void)?, onShowInfo: ((Asset) -> Void)?, onDoubleClick: ((Asset) -> Void)?, isBlurred: Bool, cellSize: CGFloat) {
             self.assets = assets
             self.onSelect = onSelect
+            self.onShowInfo = onShowInfo
             self.onDoubleClick = onDoubleClick
             self.isBlurred = isBlurred
             self.currentCellSize = cellSize
@@ -102,6 +106,7 @@ struct AssetGridView: NSViewRepresentable {
             let item = collectionView.makeItem(withIdentifier: AssetCell.identifier, for: indexPath)
             if let cell = item as? AssetCell, indexPath.item < assets.count {
                 cell.isBlurred = isBlurred
+                cell.onShowInfo = onShowInfo
                 cell.onDoubleClick = onDoubleClick
                 cell.configure(with: assets[indexPath.item])
             }

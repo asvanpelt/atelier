@@ -3,14 +3,17 @@ import CryptoKit
 
 actor FileHasher {
     private let queue = OperationQueue()
+    private let networkQueue = OperationQueue()
 
     init() {
         queue.maxConcurrentOperationCount = ProcessInfo.processInfo.activeProcessorCount
+        networkQueue.maxConcurrentOperationCount = 1
     }
 
-    func hash(url: URL) async throws -> String {
+    func hash(url: URL, isNetworkMounted: Bool = false) async throws -> String {
         try await withCheckedThrowingContinuation { continuation in
-            queue.addOperation {
+            let targetQueue = isNetworkMounted ? networkQueue : queue
+            targetQueue.addOperation {
                 do {
                     let result = try Self.sha256(url: url)
                     continuation.resume(returning: result)

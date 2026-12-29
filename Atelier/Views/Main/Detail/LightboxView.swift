@@ -395,7 +395,7 @@ struct LightboxView: View {
 
     private func thumbnailImage(for asset: Asset) -> NSImage? {
         let hashPrefix = String(asset.fileHash.prefix(8))
-        for size in [800, 400, 200] {
+        for size in [ThumbnailService.gridSize, ThumbnailService.previewSize] {
             let url = AppConstants.thumbnailsDir
                 .appendingPathComponent("\(size)")
                 .appendingPathComponent(hashPrefix)

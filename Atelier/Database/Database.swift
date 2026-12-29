@@ -56,6 +56,9 @@ final class Database {
         migrator.registerMigration("M005_FaceClustering") { db in
             try M005_FaceClustering.migrate(db)
         }
+        migrator.registerMigration("M006_LibraryRootStorageKind") { db in
+            try M006_LibraryRootStorageKind.migrate(db)
+        }
 
         try migrator.migrate(pool)
         try M002_VectorTables.ensureVectorTables(pool)

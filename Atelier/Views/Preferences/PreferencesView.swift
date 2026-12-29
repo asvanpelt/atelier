@@ -9,6 +9,7 @@ struct PreferencesView: View {
 
     @AppStorage("scanIntervalSeconds") private var scanInterval: Int = 30
     @AppStorage("gridCellSize") private var defaultCellSize: Double = 200
+    @AppStorage("faceClusterThreshold") private var faceClusterThreshold: Double = Double(FaceClusteringService.defaultClusterThreshold)
 
     @State private var previewColor: Color = .blue
 
@@ -97,7 +98,7 @@ struct PreferencesView: View {
             List {
                 ForEach(libraryRoots, id: \.id) { root in
                     HStack {
-                        Image(systemName: root.exists ? "folder.fill" : "folder.badge.questionmark")
+                        Image(systemName: iconName(for: root))
                             .foregroundStyle(root.exists ? .blue : .orange)
                         VStack(alignment: .leading) {
                             Text(root.label ?? root.url.lastPathComponent)
@@ -105,6 +106,11 @@ struct PreferencesView: View {
                             Text(root.path)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                            if root.storageKind == .networkMounted {
+                                Text("Carpeta de red")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                         Spacer()
                         if let lastScan = root.lastScanAt {
@@ -133,6 +139,18 @@ struct PreferencesView: View {
             }
         }
         .padding()
+    }
+
+    private func iconName(for root: LibraryRoot) -> String {
+        guard root.exists else { return "folder.badge.questionmark" }
+        switch root.storageKind {
+        case .networkMounted:
+            return "network"
+        case .external:
+            return "externaldrive"
+        case .local:
+            return "folder.fill"
+        }
     }
 
     @ViewBuilder
@@ -234,6 +252,31 @@ struct PreferencesView: View {
                 Button("Abrir carpeta de datos en Finder") {
                     NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: AppConstants.appSupportDir.path)
                 }
+            }
+
+            Section("Agrupación de caras") {
+                LabeledContent("Sensibilidad") {
+                    HStack(spacing: 8) {
+                        Text("Estricto")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Slider(value: $faceClusterThreshold, in: 0.35...0.65, step: 0.01)
+                            .frame(width: 160)
+                        Text("Laxo")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                LabeledContent("Distancia máxima") {
+                    Text(faceClusterThreshold, format: .number.precision(.fractionLength(2)))
+                        .monospacedDigit()
+                }
+                Button("Restaurar valor recomendado") {
+                    faceClusterThreshold = Double(FaceClusteringService.defaultClusterThreshold)
+                }
+                Text("Se aplica al volver a pulsar “Reagrupar caras”. Valores más altos unen más rostros, pero también aumentan el riesgo de mezclar personas distintas.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)

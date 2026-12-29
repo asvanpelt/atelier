@@ -37,12 +37,12 @@ struct AssetThumbnailTile: View {
     }
 
     private func load() async {
-        let cached = await thumbnailService.thumbnail(for: asset, size: 400)
+        let cached = await thumbnailService.thumbnail(for: asset, size: ThumbnailService.gridSize)
         let url: URL?
         if let cached {
             url = cached
         } else {
-            url = (try? await thumbnailService.generateSingle(for: asset, size: 400)) ?? nil
+            url = (try? await thumbnailService.generateSingle(for: asset, size: ThumbnailService.gridSize)) ?? nil
         }
         guard let url else { return }
         let loaded = await Self.loadImage(url: url)

@@ -1,5 +1,6 @@
 import Foundation
 import ImageIO
+import CryptoKit
 @preconcurrency import AVFoundation
 
 final class IndexingService: @unchecked Sendable {
@@ -63,27 +64,46 @@ final class IndexingService: @unchecked Sendable {
             return
         }
 
-        let fsItems = await enumerateMediaFiles(in: url)
-        let totalCount = fsItems.count
+        Logger.indexing.info("Escaneando \(root.path)")
+        onProgress?(0, 0)
 
-        Logger.indexing.info("Escaneando \(root.path): \(totalCount) archivos encontrados")
+        guard let enumerator = FileManager.default.enumerator(
+            at: url,
+            includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey],
+            options: [.skipsHiddenFiles, .skipsPackageDescendants]
+        ) else {
+            Logger.indexing.warning("No se pudo enumerar root: \(root.path)")
+            return
+        }
 
+        var processedCount = 0
         var lastProgressEmit: TimeInterval = 0
         let progressInterval: TimeInterval = 0.1
+        var fsPaths = Set<String>()
 
-        for (index, fileURL) in fsItems.enumerated() {
+        while let fileURL = enumerator.nextObject() as? URL {
+            guard isIndexableMediaFile(fileURL) else { continue }
+
+            processedCount += 1
+            fsPaths.insert(fileURL.path)
+
             let now = Date.now.timeIntervalSinceReferenceDate
-            let isLast = (index + 1) == totalCount
-            if isLast || (now - lastProgressEmit) >= progressInterval {
+            if (now - lastProgressEmit) >= progressInterval {
                 lastProgressEmit = now
-                onProgress?(index + 1, totalCount)
+                onProgress?(processedCount, 0)
             }
 
             let path = fileURL.path
             let existing = try? await assetRepo.findByPath(path)
+            let resourceValues = try? fileURL.resourceValues(forKeys: [
+                .creationDateKey,
+                .contentModificationDateKey,
+                .fileSizeKey
+            ])
 
-            let currentMod = fileURL.modificationDate ?? Date.now
-            let currentSize = fileURL.fileSize
+            let currentMod = resourceValues?.contentModificationDate ?? Date.now
+            let currentSize = Int64(resourceValues?.fileSize ?? 0)
+            let createdAt = resourceValues?.creationDate ?? currentMod
 
             if let existing {
                 // La fecha persistida pierde la precisión sub-milisegundo de
@@ -91,7 +111,14 @@ final class IndexingService: @unchecked Sendable {
                 let modChanged = abs(existing.modifiedAt.timeIntervalSince(currentMod)) > 0.001
                 if modChanged || existing.fileSize != currentSize {
                     do {
-                        let asset = try await indexFile(url: fileURL, existing: existing)
+                        let asset = try await indexFile(
+                            url: fileURL,
+                            root: root,
+                            existing: existing,
+                            fileSize: currentSize,
+                            createdAt: createdAt,
+                            modifiedAt: currentMod
+                        )
                         onAssetIndexed?(asset)
                     } catch {
                         Logger.indexing.error("Error reindexando \(path): \(error)")
@@ -99,7 +126,14 @@ final class IndexingService: @unchecked Sendable {
                 }
             } else {
                 do {
-                    let asset = try await indexFile(url: fileURL, existing: nil)
+                    let asset = try await indexFile(
+                        url: fileURL,
+                        root: root,
+                        existing: nil,
+                        fileSize: currentSize,
+                        createdAt: createdAt,
+                        modifiedAt: currentMod
+                    )
                     onAssetIndexed?(asset)
                 } catch {
                     Logger.indexing.error("Error indexando \(path): \(error)")
@@ -107,7 +141,7 @@ final class IndexingService: @unchecked Sendable {
             }
         }
 
-        let fsPaths = Set(fsItems.map(\.path))
+        onProgress?(processedCount, processedCount)
         await detectDeletedOrMoved(rootPath: root.path, fsPaths: fsPaths)
 
         if let rootId = root.id {
@@ -150,6 +184,11 @@ final class IndexingService: @unchecked Sendable {
                     )
                 }
                 try await visionRepo.saveFaceObservations(records)
+                try await visionRepo.deleteDuplicateUnassignedFaces()
+                let savedFaces = try await visionRepo.facesFor(assetId: id)
+                for face in savedFaces where !VisionService.isFaceEmbeddingData(face.embedding) {
+                    await clusteringService.computeEmbedding(for: face)
+                }
             }
 
             Logger.indexing.info("Vision completado para \(url.lastPathComponent): OCR=\(ocrResults.count) Class=\(classifications.count) Faces=\(faces.count)")
@@ -180,6 +219,7 @@ final class IndexingService: @unchecked Sendable {
                 } else {
                     if let id = asset.id {
                         try? await assetRepo.markDeleted(id: id)
+                        await thumbnailService.removeThumbnails(for: asset)
                         Logger.indexing.info("Archivo eliminado: \(path)")
                     }
                 }
@@ -189,15 +229,54 @@ final class IndexingService: @unchecked Sendable {
         }
     }
 
-    private func indexFile(url: URL, existing: Asset? = nil) async throws -> Asset {
+    private func indexFile(
+        url: URL,
+        root: LibraryRoot,
+        existing: Asset? = nil,
+        fileSize: Int64,
+        createdAt: Date,
+        modifiedAt: Date
+    ) async throws -> Asset {
         let now = Date()
-
-        let hash = try await fileHasher.hash(url: url)
-        let fileSize = url.fileSize
+        let isNetworkMounted = root.storageKind.isNetworkMounted
         let mimeType = url.mimeType
         let mediaType = url.mediaType
-        let createdAt = url.creationDate ?? now
-        let modifiedAt = url.modificationDate ?? now
+
+        var existing = existing
+
+        let hash = if isNetworkMounted {
+            existing?.fileHash ?? Self.networkFingerprint(url: url, fileSize: fileSize, modifiedAt: modifiedAt)
+        } else {
+            try await fileHasher.hash(url: url)
+        }
+
+        if !isNetworkMounted, existing == nil,
+           let moved = try? await assetRepo.findByHash(hash),
+           let movedId = moved.id,
+           moved.filePath != url.path,
+           !FileManager.default.fileExists(atPath: moved.filePath) {
+            try? await assetRepo.updatePath(id: movedId, newPath: url.path)
+            existing = Asset(
+                id: movedId,
+                filePath: url.path,
+                fileHash: moved.fileHash,
+                fileSize: moved.fileSize,
+                mimeType: moved.mimeType,
+                mediaType: moved.mediaType,
+                width: moved.width,
+                height: moved.height,
+                durationMs: moved.durationMs,
+                createdAt: moved.createdAt,
+                modifiedAt: moved.modifiedAt,
+                importedAt: moved.importedAt,
+                indexedAt: moved.indexedAt,
+                indexingVersion: moved.indexingVersion,
+                deletedAt: moved.deletedAt,
+                source: moved.source,
+                sourceAccount: moved.sourceAccount
+            )
+            Logger.indexing.info("Ruta actualizada por hash: \(moved.filePath) -> \(url.path)")
+        }
 
         var asset = Asset(
             id: existing?.id,
@@ -228,7 +307,11 @@ final class IndexingService: @unchecked Sendable {
             asset.sourceAccount = existing?.sourceAccount
         }
 
-        if mediaType == .image {
+        if isNetworkMounted {
+            asset.width = existing?.width
+            asset.height = existing?.height
+            asset.durationMs = existing?.durationMs
+        } else if mediaType == .image {
             if let dims = extractImageDimensions(url: url) {
                 asset.width = dims.width
                 asset.height = dims.height
@@ -242,35 +325,33 @@ final class IndexingService: @unchecked Sendable {
 
         let saved = try await assetRepo.upsert(asset)
 
-        do {
-            try await thumbnailService.generate(for: saved)
-        } catch {
-            Logger.indexing.warning("Thumbnail falló para \(url.path): \(error)")
+        if !isNetworkMounted || saved.mediaType == .image {
+            do {
+                try await thumbnailService.generate(for: saved)
+            } catch {
+                Logger.indexing.warning("Thumbnail falló para \(url.path): \(error)")
+            }
         }
 
-        if saved.mediaType == .image, let savedId = saved.id {
+        if !isNetworkMounted, saved.mediaType == .image, let savedId = saved.id {
             await runVisionPipeline(asset: saved, id: savedId)
         }
 
         return saved
     }
 
-    private func enumerateMediaFiles(in directory: URL) async -> [URL] {
-        await Task.detached(priority: .userInitiated) {
-            guard let enumerator = FileManager.default.enumerator(
-                at: directory,
-                includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles, .skipsPackageDescendants]
-            ) else { return [] }
+    private nonisolated static func networkFingerprint(url: URL, fileSize: Int64, modifiedAt: Date) -> String {
+        let raw = "\(url.path)|\(fileSize)|\(modifiedAt.timeIntervalSinceReferenceDate)"
+        let digest = SHA256.hash(data: Data(raw.utf8))
+        return digest.map { byte in
+            String(byte, radix: 16, uppercase: false).padding(toLength: 2, withPad: "0", startingAt: 0)
+        }.joined()
+    }
 
-            var files: [URL] = []
-            while let fileURL = enumerator.nextObject() as? URL {
-                if fileURL.isImage || fileURL.isVideo {
-                    files.append(fileURL)
-                }
-            }
-            return files
-        }.value
+    private func isIndexableMediaFile(_ fileURL: URL) -> Bool {
+        let filename = fileURL.lastPathComponent
+        guard !filename.hasPrefix("._") else { return false }
+        return fileURL.isImage || fileURL.isVideo
     }
 
     private func extractImageDimensions(url: URL) -> (width: Int, height: Int)? {

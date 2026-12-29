@@ -21,6 +21,9 @@ struct PeopleManagerView: View {
     @State private var assignClusterTarget: Int64?
     @State private var showAssignCluster = false
     @State private var newPersonForClusterName = ""
+    @State private var assignFaceTarget: FaceObservation?
+    @State private var showAssignFace = false
+    @State private var newPersonForFaceName = ""
     @State private var clusterDetailItem: ClusterDetailSheet?
 
     private static let unassignedSentinel: Int64 = -1
@@ -66,11 +69,29 @@ struct PeopleManagerView: View {
             .padding(24)
             .frame(width: 360)
         }
+        .sheet(isPresented: $showAssignFace) {
+            VStack(spacing: 16) {
+                Text("Crear persona y asignar rostro").font(.headline)
+                TextField("Nombre", text: $newPersonForFaceName)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { Task { await commitAssignFaceToNewPerson() } }
+                HStack {
+                    Button("Cancelar") { showAssignFace = false }
+                    Spacer()
+                    Button("Crear y asignar") { Task { await commitAssignFaceToNewPerson() } }
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(newPersonForFaceName.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+            .padding(24)
+            .frame(width: 360)
+        }
         .sheet(item: $clusterDetailItem) { item in
             ClusterDetailView(
                 clusterId: item.id,
                 visionRepo: visionRepo,
                 assetRepo: assetRepo,
+                personRepo: personRepo,
                 thumbnailService: thumbnailService,
                 persons: persons,
                 onClose: { clusterDetailItem = nil },
@@ -491,6 +512,12 @@ struct PeopleManagerView: View {
                                 Task { await reassign(face: face, to: person) }
                             }
                         }
+                        Divider()
+                    }
+                    Button("Crear nueva persona…") {
+                        assignFaceTarget = face
+                        newPersonForFaceName = ""
+                        showAssignFace = true
                     }
                 } label: {
                     Label("Asignar a…", systemImage: "person.crop.circle.badge.plus")
@@ -518,6 +545,12 @@ struct PeopleManagerView: View {
                         Button(person.name) {
                             Task { await reassign(face: face, to: person) }
                         }
+                    }
+                    Divider()
+                    Button("Crear nueva persona…") {
+                        assignFaceTarget = face
+                        newPersonForFaceName = ""
+                        showAssignFace = true
                     }
                 }
             }
@@ -745,6 +778,24 @@ struct PeopleManagerView: View {
             await reloadPersons()
         } catch {
             Logger.ui.error("Error creando persona desde cluster: \(error)")
+        }
+    }
+
+    private func commitAssignFaceToNewPerson() async {
+        let trimmed = newPersonForFaceName.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, let face = assignFaceTarget, let faceId = face.id else { return }
+        do {
+            let created = try await personRepo.insert(Person(id: nil, name: trimmed, namespace: nil, notes: nil, createdAt: Date()))
+            if let personId = created.id {
+                try await visionRepo.reassignFace(id: faceId, toPersonId: personId)
+            }
+            showAssignFace = false
+            assignFaceTarget = nil
+            newPersonForFaceName = ""
+            selectedPersonId = created.id
+            await reloadPersons()
+        } catch {
+            Logger.ui.error("Error creando persona desde rostro: \(error)")
         }
     }
 

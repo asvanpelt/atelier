@@ -112,6 +112,28 @@ final class VisionRepository: @unchecked Sendable {
         }
     }
 
+    func deleteDuplicateUnassignedFaces() async throws {
+        let pool = try db.pool
+        try await pool.write { db in
+            try db.execute(sql: """
+                DELETE FROM face_observations
+                WHERE person_id IS NULL
+                  AND is_confirmed = 0
+                  AND id NOT IN (
+                    SELECT MIN(id)
+                    FROM face_observations
+                    WHERE person_id IS NULL
+                      AND is_confirmed = 0
+                    GROUP BY asset_id,
+                             ROUND(bbox_x, 6),
+                             ROUND(bbox_y, 6),
+                             ROUND(bbox_w, 6),
+                             ROUND(bbox_h, 6)
+                  )
+                """)
+        }
+    }
+
     func facesFor(assetId: Int64) async throws -> [FaceObservation] {
         let pool = try db.pool
         return try await pool.read { db in
@@ -136,7 +158,7 @@ final class VisionRepository: @unchecked Sendable {
         let pool = try db.pool
         try await pool.write { db in
             try db.execute(
-                sql: "UPDATE face_observations SET person_id = ?, is_confirmed = 1 WHERE id = ?",
+                sql: "UPDATE face_observations SET person_id = ?, is_confirmed = 1, cluster_id = NULL WHERE id = ?",
                 arguments: [personId, id]
             )
         }
@@ -222,31 +244,53 @@ final class VisionRepository: @unchecked Sendable {
     func facesWithEmbeddingUnassigned() async throws -> [FaceObservation] {
         let pool = try db.pool
         return try await pool.read { db in
-            try FaceObservation
-                .filter(FaceObservation.Columns.personId == nil)
-                .filter(FaceObservation.Columns.embedding != nil)
-                .fetchAll(db)
+            try FaceObservation.fetchAll(db, sql: """
+                SELECT * FROM face_observations
+                WHERE person_id IS NULL
+                  AND is_confirmed = 0
+                  AND embedding IS NOT NULL
+                  AND length(embedding) = ?
+                  AND id IN (
+                    SELECT MIN(id)
+                    FROM face_observations
+                    WHERE person_id IS NULL
+                      AND is_confirmed = 0
+                      AND embedding IS NOT NULL
+                      AND length(embedding) = ?
+                    GROUP BY asset_id,
+                             ROUND(bbox_x, 6),
+                             ROUND(bbox_y, 6),
+                             ROUND(bbox_w, 6),
+                             ROUND(bbox_h, 6)
+                  )
+                """, arguments: [
+                    512 * MemoryLayout<Float>.size,
+                    512 * MemoryLayout<Float>.size,
+                ])
         }
     }
 
     func facesNeedingEmbedding(limit: Int = 5000) async throws -> [FaceObservation] {
         let pool = try db.pool
         return try await pool.read { db in
-            try FaceObservation
-                .filter(FaceObservation.Columns.embedding == nil)
-                .limit(limit)
-                .fetchAll(db)
+            try FaceObservation.fetchAll(db, sql: """
+                SELECT * FROM face_observations
+                WHERE embedding IS NULL OR length(embedding) != ?
+                LIMIT ?
+                """, arguments: [512 * MemoryLayout<Float>.size, limit])
         }
     }
 
     func confirmedFacesWithEmbedding() async throws -> [FaceObservation] {
         let pool = try db.pool
         return try await pool.read { db in
-            try FaceObservation
-                .filter(FaceObservation.Columns.personId != nil)
-                .filter(FaceObservation.Columns.isConfirmed == true)
-                .filter(FaceObservation.Columns.embedding != nil)
-                .fetchAll(db)
+            try FaceObservation.fetchAll(db, sql: """
+                SELECT * FROM face_observations
+                WHERE person_id IS NOT NULL
+                  AND is_confirmed = 1
+                  AND embedding IS NOT NULL
+                  AND length(embedding) = ?
+                """, arguments: [512 * MemoryLayout<Float>.size])
         }
     }
 
@@ -263,7 +307,9 @@ final class VisionRepository: @unchecked Sendable {
             try Row.fetchAll(db, sql: """
                 SELECT cluster_id, COUNT(*) AS c, MIN(id) AS sample
                 FROM face_observations
-                WHERE person_id IS NULL AND cluster_id IS NOT NULL
+                WHERE person_id IS NULL
+                  AND is_confirmed = 0
+                  AND cluster_id IS NOT NULL
                 GROUP BY cluster_id
                 ORDER BY c DESC
                 """).map { row in
@@ -275,10 +321,13 @@ final class VisionRepository: @unchecked Sendable {
     func facesInCluster(_ clusterId: Int64) async throws -> [FaceObservation] {
         let pool = try db.pool
         return try await pool.read { db in
-            try FaceObservation
-                .filter(FaceObservation.Columns.clusterId == clusterId)
-                .filter(FaceObservation.Columns.personId == nil)
-                .fetchAll(db)
+            try FaceObservation.fetchAll(db, sql: """
+                SELECT * FROM face_observations
+                WHERE cluster_id = ?
+                  AND person_id IS NULL
+                  AND is_confirmed = 0
+                ORDER BY asset_id DESC, id ASC
+                """, arguments: [clusterId])
         }
     }
 
@@ -286,7 +335,7 @@ final class VisionRepository: @unchecked Sendable {
         let pool = try db.pool
         try await pool.write { db in
             try db.execute(
-                sql: "UPDATE face_observations SET person_id = ?, is_confirmed = 1 WHERE cluster_id = ? AND person_id IS NULL",
+                sql: "UPDATE face_observations SET person_id = ?, is_confirmed = 1, cluster_id = NULL WHERE cluster_id = ? AND person_id IS NULL",
                 arguments: [personId, clusterId]
             )
         }
@@ -303,7 +352,7 @@ final class VisionRepository: @unchecked Sendable {
         let pool = try db.pool
         try await pool.write { db in
             try db.execute(
-                sql: "UPDATE face_observations SET person_id = ?, is_confirmed = 1 WHERE id = ?",
+                sql: "UPDATE face_observations SET person_id = ?, is_confirmed = 1, cluster_id = NULL WHERE id = ?",
                 arguments: [toPersonId, id]
             )
         }

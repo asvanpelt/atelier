@@ -40,17 +40,21 @@ struct FaceThumbnailView: View {
     }
 
     private func load() async {
+        await MainActor.run { self.image = nil }
         guard let asset = (try? await assetRepo.find(id: face.assetId)) ?? nil else { return }
-        let cached = await thumbnailService.thumbnail(for: asset, size: 512)
+        let cached = await thumbnailService.thumbnail(for: asset, size: ThumbnailService.gridSize)
         let url: URL?
         if let cached {
             url = cached
         } else {
-            url = (try? await thumbnailService.generateSingle(for: asset, size: 512)) ?? nil
+            url = (try? await thumbnailService.generateSingle(for: asset, size: ThumbnailService.gridSize)) ?? nil
         }
         let source = url ?? asset.fileURL
         let cropped = await Self.crop(source: source, face: face, output: size * 2)
-        await MainActor.run { self.image = cropped }
+        await MainActor.run {
+            guard self.face.id == face.id else { return }
+            self.image = cropped
+        }
     }
 
     nonisolated static func crop(source: URL, face: FaceObservation, output: CGFloat) async -> NSImage? {

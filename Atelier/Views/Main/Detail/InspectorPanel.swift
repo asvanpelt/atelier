@@ -357,7 +357,7 @@ struct InspectorPanel: View {
     private func loadPreviewImage() async {
         let hashPrefix = String(asset.fileHash.prefix(8))
         let thumbURL = AppConstants.thumbnailsDir
-            .appendingPathComponent("400")
+            .appendingPathComponent("\(ThumbnailService.gridSize)")
             .appendingPathComponent(hashPrefix)
             .appendingPathComponent("\(asset.id ?? 0).jpg")
 
