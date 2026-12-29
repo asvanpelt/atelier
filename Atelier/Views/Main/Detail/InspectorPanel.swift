@@ -12,6 +12,10 @@ struct InspectorPanel: View {
     var onTagsChanged: () async -> Void = {}
     var onFacesChanged: () -> Void = {}
     var onOpenFace: (FaceTarget) -> Void = { _ in }
+    /// Falso mientras hay otro análisis o agrupación en marcha.
+    var canAnalyze = true
+    /// Analiza solo esta foto; devuelve si se pudo.
+    var onAnalyze: (Asset) async -> Bool = { _ in false }
 
     @State private var previewImage: NSImage?
     @State private var assetTags: [(tag: Tag, source: String, confidence: Double?)] = []
@@ -20,6 +24,10 @@ struct InspectorPanel: View {
     @State private var faceObservations: [FaceObservation] = []
     @State private var relatedCounts: [FaceTarget: Int] = [:]
     @State private var allPersons: [Person] = []
+    /// `nil` hasta que se consulta.
+    @State private var isAnalyzed: Bool?
+    @State private var analyzingId: Int64?
+    @State private var failedId: Int64?
     @State private var showAddTag = false
     @State private var newTagText = ""
 
@@ -29,6 +37,7 @@ struct InspectorPanel: View {
                 preview
                 fileInfo
                 sourceSection
+                pendingAnalysisSection
                 facesSection
                 tagsSection
                 visionSection
@@ -252,6 +261,52 @@ struct InspectorPanel: View {
     }
 
     @ViewBuilder
+    private var pendingAnalysisSection: some View {
+        if asset.mediaType == .image, isAnalyzed == false {
+            VStack(alignment: .leading, spacing: 8) {
+                Label("Foto sin analizar", systemImage: "eye.trianglebadge.exclamationmark")
+                    .font(.subheadline.weight(.medium))
+                Text(failedId == asset.id
+                    ? "No se pudo analizar. Comprobá que el archivo se pueda abrir."
+                    : "Todavía no se buscaron rostros, texto ni contenido.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                analyzeButton("Analizar foto")
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
+            .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+    }
+
+    private func analyzeButton(_ title: String) -> some View {
+        Button {
+            Task { await analyze() }
+        } label: {
+            if analyzingId == asset.id {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("Analizando…")
+                }
+            } else {
+                Label(title, systemImage: "eye")
+            }
+        }
+        .disabled(!canAnalyze || analyzingId != nil)
+    }
+
+    private func analyze() async {
+        let target = asset
+        analyzingId = target.id
+        failedId = nil
+        let succeeded = await onAnalyze(target)
+        analyzingId = nil
+        if !succeeded { failedId = target.id }
+        await loadVisionData()
+    }
+
+    @ViewBuilder
     private var facesSection: some View {
         if !faceObservations.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
@@ -311,6 +366,11 @@ struct InspectorPanel: View {
                 Label("Copiar ruta completa", systemImage: "doc.on.doc")
             }
             .buttonStyle(.borderless)
+
+            if asset.mediaType == .image, isAnalyzed == true {
+                analyzeButton("Volver a analizar")
+                    .buttonStyle(.borderless)
+            }
         }
     }
 
@@ -350,6 +410,7 @@ struct InspectorPanel: View {
             let labels = try await visionRepo.classificationsFor(assetId: assetId)
             let text = try await visionRepo.ocrTextFor(assetId: assetId)
             let faces = try await visionRepo.facesFor(assetId: assetId)
+            let analyzed = try await visionRepo.isAnalyzed(assetId: assetId)
             let persons = try await personRepo.findAll()
             var counts: [FaceTarget: Int] = [:]
             for target in Set(faces.map(FaceTarget.init)) {
@@ -366,6 +427,7 @@ struct InspectorPanel: View {
             // De izquierda a derecha, como se ven en la foto.
             faceObservations = faces.sorted { $0.bboxX < $1.bboxX }
             relatedCounts = counts
+            isAnalyzed = analyzed
             allPersons = persons
         } catch is CancellationError {
             return

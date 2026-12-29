@@ -382,6 +382,59 @@ import Testing
         #expect(try await lib.vision.faceCountFor(clusterId: 7) == 1)
     }
 
+    @Test func analysisIsPendingUntilItSucceeds() async throws {
+        let lib = try TestLibrary()
+        // Una foto lisa: sin caras, texto ni etiquetas también queda analizada.
+        let context = try #require(CGContext(
+            data: nil, width: 200, height: 200, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        let url = lib.file("lisa.png")
+        let destination = try #require(CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, try #require(context.makeImage()), nil)
+        #expect(CGImageDestinationFinalize(destination))
+
+        let plain = try await lib.insertAsset(url.path)
+        let missing = try await lib.insertAsset("/no-existe.jpg")
+        _ = try await lib.insertAsset("/eliminada.jpg", deleted: true)
+        #expect(try await lib.vision.pendingAnalysisCount() == 2)
+
+        for asset in try await lib.vision.assetsPendingAnalysis() {
+            let succeeded = await lib.indexing.runVisionPipeline(asset: asset, id: asset.id!)
+            #expect(succeeded == (asset.id == plain))
+        }
+        #expect(try await lib.vision.isAnalyzed(assetId: plain))
+        #expect(try await lib.vision.assetsPendingAnalysis().map(\.id) == [missing])
+
+        try await lib.vision.invalidateAnalysis(assetId: plain)
+        #expect(try await lib.vision.pendingAnalysisCount() == 2)
+    }
+
+    @Test func detectedLabelsAreCountedFilteredAndExported() async throws {
+        let lib = try TestLibrary()
+        let a = try await lib.insertAsset("/a.jpg")
+        let b = try await lib.insertAsset("/b.jpg")
+        let deleted = try await lib.insertAsset("/c.jpg", deleted: true)
+        for (id, labels) in [(a, ["dog", "hot_dog"]), (b, ["hot_dog"]), (deleted, ["dog"])] {
+            try await lib.vision.saveClassifications(assetId: id, labels.map {
+                VisionClassification(assetId: id, label: $0, confidence: 0.9)
+            })
+            try await lib.vision.markAnalyzed(assetId: id)
+        }
+        try await lib.vision.saveOCR(assetId: b, text: "=Hola; \"año\"", language: "es")
+
+        #expect(try await lib.vision.labelCounts().map { "\($0.label):\($0.count)" } == ["hot_dog:2", "dog:1"])
+        // La etiqueta es exacta: "dog" no trae "hot_dog".
+        #expect(try await lib.assets.find(filter: .label("dog")).map(\.id) == [a])
+
+        let export = try await lib.vision.analysisExport()
+        #expect(export.map(\.path) == ["/a.jpg", "/b.jpg"])
+        let csv = CSV.data(header: ["A", "T"], rows: export.map { [$0.path, $0.text] }, separator: ";")
+        #expect(String(decoding: csv, as: UTF8.self)
+            == "\u{FEFF}\"A\";\"T\"\r\n\"/a.jpg\";\"\"\r\n\"/b.jpg\";\"'=Hola; \"\"año\"\"\"\r\n")
+        #expect(VisionService.supportedLabels.count > 500)
+    }
+
     @Test func deletedAssetsAreHidden() async throws {
         let lib = try TestLibrary()
         let live = try await lib.insertAsset("/a.jpg")

@@ -2,9 +2,17 @@ import SwiftUI
 
 struct TagsManagerSheet: View {
     let tagRepo: TagRepository
+    let visionRepo: VisionRepository
     let onClose: () -> Void
     let onFilterByTag: (Tag) -> Void
+    let onFilterByLabel: (String) -> Void
 
+    private enum Section: String, CaseIterable {
+        case tags = "Mis tags"
+        case detected = "Detectadas por Vision"
+    }
+
+    @State private var section = Section.tags
     @State private var tags: [Tag] = []
     @State private var assetCounts: [Int64: Int] = [:]
     @State private var selectedNamespace: String? = ""
@@ -36,12 +44,19 @@ struct TagsManagerSheet: View {
 
             Divider()
 
-            HSplitView {
-                namespaceList
-                    .frame(minWidth: 180, idealWidth: 220, maxWidth: 280)
+            if section == .detected {
+                DetectedLabelsView(visionRepo: visionRepo) { label in
+                    onFilterByLabel(label)
+                    onClose()
+                }
+            } else {
+                HSplitView {
+                    namespaceList
+                        .frame(minWidth: 180, idealWidth: 220, maxWidth: 280)
 
-                tagDetail
-                    .frame(maxWidth: .infinity)
+                    tagDetail
+                        .frame(maxWidth: .infinity)
+                }
             }
         }
         .frame(minWidth: 760, minHeight: 480, idealHeight: 540)
@@ -75,18 +90,26 @@ struct TagsManagerSheet: View {
                 .foregroundStyle(.tint)
             Text("Administrar tags")
                 .font(.title3.weight(.semibold))
+            Picker("Sección", selection: $section) {
+                ForEach(Section.allCases, id: \.self) { Text($0.rawValue) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
             Spacer()
 
-            TextField("Buscar tag…", text: $searchText)
-                .textFieldStyle(.roundedBorder)
-                .frame(width: 220)
+            if section == .tags {
+                TextField("Buscar tag…", text: $searchText)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(maxWidth: 180)
 
-            Button {
-                newValue = ""
-                newNamespace = selectedNamespace == "" ? "" : (selectedNamespace ?? "")
-                showNew = true
-            } label: {
-                Label("Nuevo tag", systemImage: "plus")
+                Button {
+                    newValue = ""
+                    newNamespace = selectedNamespace == "" ? "" : (selectedNamespace ?? "")
+                    showNew = true
+                } label: {
+                    Label("Nuevo tag", systemImage: "plus")
+                }
             }
 
             Button("Cerrar", action: onClose)
@@ -100,7 +123,7 @@ struct TagsManagerSheet: View {
     private var namespaceList: some View {
         VStack(spacing: 0) {
             List(selection: $selectedNamespace) {
-                Section("Categorías") {
+                SwiftUI.Section("Categorías") {
                     namespaceRow(label: "Todos", icon: "rectangle.3.group", value: "", count: tags.count)
 
                     ForEach(namespaces, id: \.self) { ns in

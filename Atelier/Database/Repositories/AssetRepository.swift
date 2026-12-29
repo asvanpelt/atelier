@@ -7,6 +7,8 @@ enum AssetFilter: Equatable, Sendable {
     case tag(Int64)
     case person(Int64)
     case source(String, account: String?)
+    /// Etiqueta exacta detectada por Vision.
+    case label(String)
 }
 
 final class AssetRepository: @unchecked Sendable {
@@ -286,6 +288,9 @@ final class AssetRepository: @unchecked Sendable {
                          WHERE person_id = ? AND (is_confirmed = 1 OR confidence > 0.65))
                 """)
             arguments += [id]
+        case .label(let label):
+            conditions.append("a.id IN (SELECT asset_id FROM vision_classifications WHERE label = ?)")
+            arguments += [label]
         case .source(let source, let account):
             conditions.append("a.source = ?")
             arguments += [source]

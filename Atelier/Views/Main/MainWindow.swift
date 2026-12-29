@@ -61,6 +61,9 @@ struct MainWindow: View {
     @State private var newPersonName = ""
     @State private var isAnalyzing = false
     @State private var analyzeProgress = ""
+    @State private var analysisTask: Task<(done: Int, failed: Int), Never>?
+    @State private var pendingAnalysis = 0
+    @State private var failedAnalyses = 0
     @State private var isGeneratingVideoThumbnails = false
     @State private var videoThumbnailProgress = ""
     @State private var thumbnailsBlurred = true
@@ -132,7 +135,9 @@ struct MainWindow: View {
                             onOpenFace: { target in
                                 faceTarget = target
                                 selectedItem = .faces
-                            }
+                            },
+                            canAnalyze: !isAnalyzing && !isClustering,
+                            onAnalyze: { await analyzeSingle($0) }
                         )
                     }
                 }
@@ -202,12 +207,17 @@ struct MainWindow: View {
             .sheet(isPresented: $showTagsManager) {
                 TagsManagerSheet(
                     tagRepo: tagRepo,
+                    visionRepo: visionRepo,
                     onClose: {
                         showTagsManager = false
                         Task { await loadTagsAndPersons() }
                     },
                     onFilterByTag: { tag in
                         Task { await filterByTag(tag) }
+                    },
+                    onFilterByLabel: { label in
+                        selectedItem = nil
+                        Task { await gridVM.apply(.label(label)) }
                     }
                 )
             }
@@ -260,16 +270,25 @@ struct MainWindow: View {
                     .disabled(isScanning || isGeneratingVideoThumbnails || gridVM.assets.isEmpty)
                     .help("Generar thumbnails de videos para la vista actual")
 
-                    Button(action: { Task { await analyzeWithVision() } }) {
-                        Label("Analizar Vision", systemImage: "eye")
+                    if let analysisTask {
+                        Button(action: { analysisTask.cancel() }) {
+                            Label("Detener análisis", systemImage: "stop.circle")
+                        }
+                        .help("Detener el análisis. Lo ya analizado se conserva")
+                    } else {
+                        Button(action: { Task { await analyzePending() } }) {
+                            Label("Analizar fotos", systemImage: "eye")
+                        }
+                        .disabled(isScanning || isAnalyzing || isClustering || pendingAnalysis == 0)
+                        .help(pendingAnalysis == 0
+                            ? "Todas las fotos están analizadas"
+                            : "Buscar rostros, texto y contenido en las \(pendingAnalysis) fotos sin analizar")
                     }
-                    .disabled(isScanning || isAnalyzing || gridVM.assets.isEmpty)
-                    .help("Ejecutar OCR, clasificación y detección de rostros")
 
                     Button(action: { showTagsManager = true }) {
                         Label("Tags", systemImage: "tag")
                     }
-                    .help("Administrar tags")
+                    .help("Administrar tags y ver las etiquetas detectadas")
 
                     Button(action: { Task { await detectSources() } }) {
                         Label("Detectar origen", systemImage: "scope")
@@ -280,7 +299,7 @@ struct MainWindow: View {
                     Button(action: { Task { await reclusterFaces() } }) {
                         Label("Reagrupar caras", systemImage: "person.3.sequence.fill")
                     }
-                    .disabled(isClustering)
+                    .disabled(isClustering || isAnalyzing)
                     .help("Calcular embeddings pendientes y agrupar rostros sin asignar")
 
                     Button(action: { openWindow(id: "organize") }) {
@@ -387,16 +406,25 @@ struct MainWindow: View {
                                 .foregroundStyle(.secondary)
                         }
                     } else {
-                        Text("\(gridVM.assets.count) de \(gridVM.totalCount) archivos")
+                        Text(statusText)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
             }
+            .alert("Hay fotos que no se pudieron analizar", isPresented: Binding(
+                get: { failedAnalyses > 0 },
+                set: { if !$0 { failedAnalyses = 0 } }
+            )) {
+                Button("Aceptar") {}
+            } message: {
+                Text("Fueron \(failedAnalyses). Quedan pendientes: comprobá que la carpeta esté conectada y volvé a pulsar el ojo.")
+            }
             .task {
                 await libraryService.loadRoots()
                 await applyGridDisplayOptions(reload: false)
                 await gridVM.load()
+                await loadPendingAnalysis()
                 await loadTagsAndPersons()
                 await loadSourceSummary()
                 if libraryRoots.isEmpty {
@@ -716,6 +744,7 @@ struct MainWindow: View {
 
     private func reloadLibrary() async {
         await gridVM.refresh()
+        await loadPendingAnalysis()
         await loadTagsAndPersons()
         await loadSourceSummary()
     }
@@ -768,21 +797,75 @@ struct MainWindow: View {
         }
     }
 
-    private func analyzeWithVision() async {
+    /// Analiza las fotos pendientes de toda la biblioteca y agrupa las caras.
+    private func analyzePending() async {
+        guard !isAnalyzing, !isClustering else { return }
         isAnalyzing = true
-        let assets = gridVM.assets.filter { $0.mediaType == .image }
-        let total = assets.count
+        analyzeProgress = "Preparando análisis…"
 
-        for (index, asset) in assets.enumerated() {
-            guard let id = asset.id else { continue }
-            analyzeProgress = "Analizando \(index + 1)/\(total)..."
-            await indexingService.runVisionPipeline(asset: asset, id: id)
+        // La tarea que se cancela es solo la del recorrido: al detenerla, lo
+        // que ya se analizó igual se agrupa.
+        let worker = Task { () -> (done: Int, failed: Int) in
+            let pending = (try? await visionRepo.assetsPendingAnalysis()) ?? []
+            let start = Date()
+            var done = 0, failed = 0
+            for (index, asset) in pending.enumerated() {
+                guard !Task.isCancelled else { break }
+                guard let id = asset.id else { continue }
+                analyzeProgress = "Analizando \(index + 1)/\(pending.count)"
+                    + remainingTime(since: start, completed: index, total: pending.count)
+                if await indexingService.runVisionPipeline(asset: asset, id: id) {
+                    done += 1
+                    pendingAnalysis = max(0, pendingAnalysis - 1)
+                    if inspectedAsset?.id == id { inspectorFacesVersion += 1 }
+                } else if !Task.isCancelled {
+                    failed += 1
+                }
+            }
+            return (done, failed)
         }
+        analysisTask = worker
+        let result = await worker.value
+        analysisTask = nil
 
         analyzeProgress = ""
         isAnalyzing = false
         resetCursor()
-        await loadTagsAndPersons()
+        failedAnalyses = result.failed
+        await loadPendingAnalysis()
+        if result.done > 0 { await reclusterFaces() }
+    }
+
+    private func analyzeSingle(_ asset: Asset) async -> Bool {
+        guard let id = asset.id, !isAnalyzing, !isClustering else { return false }
+        isAnalyzing = true
+        analyzeProgress = "Analizando foto…"
+        let succeeded = await indexingService.runVisionPipeline(asset: asset, id: id)
+        analyzeProgress = ""
+        isAnalyzing = false
+        await loadPendingAnalysis()
+        if succeeded { await reclusterFaces() }
+        return succeeded
+    }
+
+    private func loadPendingAnalysis() async {
+        do {
+            pendingAnalysis = try await visionRepo.pendingAnalysisCount()
+        } catch {
+            Logger.ui.error("Error contando fotos sin analizar: \(error)")
+        }
+    }
+
+    /// Estimación a partir de lo que ya se procesó.
+    private func remainingTime(since start: Date, completed: Int, total: Int) -> String {
+        guard completed >= 10 else { return "" }
+        let seconds = Date().timeIntervalSince(start) / Double(completed) * Double(total - completed)
+        return seconds < 60 ? " · menos de 1 min" : " · ~\(Int((seconds / 60).rounded(.up))) min"
+    }
+
+    private var statusText: String {
+        let files = "\(gridVM.assets.count) de \(gridVM.totalCount) archivos"
+        return pendingAnalysis > 0 ? "\(files) · \(pendingAnalysis) sin analizar" : files
     }
 
     private func generateVideoThumbnails() async {

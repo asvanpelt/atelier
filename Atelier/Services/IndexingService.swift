@@ -206,7 +206,9 @@ final class IndexingService: @unchecked Sendable {
         }
     }
 
-    func runVisionPipeline(asset: Asset, id: Int64, contentChanged: Bool = false) async {
+    /// Devuelve `false` si no se pudo analizar; la foto queda pendiente.
+    @discardableResult
+    func runVisionPipeline(asset: Asset, id: Int64, contentChanged: Bool = false) async -> Bool {
         let url = asset.fileURL
 
         do {
@@ -236,10 +238,13 @@ final class IndexingService: @unchecked Sendable {
             let pending = try await visionRepo.facesFor(assetId: id)
                 .filter { !$0.hasCurrentEmbedding }
             await clusteringService.computeEmbeddings(for: pending)
+            try await visionRepo.markAnalyzed(assetId: id)
 
             Logger.indexing.info("Vision completado para \(url.lastPathComponent): OCR=\(ocrResults.count) Class=\(classifications.count) Faces=\(faces.count)")
+            return true
         } catch {
             Logger.indexing.warning("Vision falló para \(url.path): \(error)")
+            return false
         }
     }
 
@@ -356,6 +361,8 @@ final class IndexingService: @unchecked Sendable {
         let contentChanged = existing.map { $0.fileHash != hash } ?? false
         if contentChanged, let existing {
             await thumbnailService.removeThumbnails(for: existing)
+            // En red no se analiza al escanear: tiene que quedar pendiente.
+            if let savedId = saved.id { try await visionRepo.invalidateAnalysis(assetId: savedId) }
         }
 
         if !isNetworkMounted || saved.mediaType == .image {

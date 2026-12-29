@@ -8,6 +8,61 @@ final class VisionRepository: @unchecked Sendable {
         self.db = db
     }
 
+    // MARK: - Estado del análisis
+
+    private static let pendingAnalysis = """
+        media_type = 'image' AND deleted_at IS NULL \
+        AND id NOT IN (SELECT asset_id FROM vision_analyses)
+        """
+
+    /// Fotos que Vision todavía no analizó, de la más nueva a la más vieja.
+    func assetsPendingAnalysis() async throws -> [Asset] {
+        let pool = try db.pool
+        return try await pool.read { db in
+            try Asset.fetchAll(db, sql: """
+                SELECT * FROM assets WHERE \(Self.pendingAnalysis) ORDER BY created_at DESC, id DESC
+                """)
+        }
+    }
+
+    func pendingAnalysisCount() async throws -> Int {
+        let pool = try db.pool
+        return try await pool.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM assets WHERE \(Self.pendingAnalysis)") ?? 0
+        }
+    }
+
+    func isAnalyzed(assetId: Int64) async throws -> Bool {
+        let pool = try db.pool
+        return try await pool.read { db in
+            try Bool.fetchOne(
+                db, sql: "SELECT EXISTS (SELECT 1 FROM vision_analyses WHERE asset_id = ?)", arguments: [assetId]
+            ) ?? false
+        }
+    }
+
+    func markAnalyzed(assetId: Int64) async throws {
+        let pool = try db.pool
+        try await pool.write { db in
+            try db.execute(
+                sql: "INSERT OR REPLACE INTO vision_analyses (asset_id, analyzed_at) VALUES (?, ?)",
+                arguments: [assetId, Date()]
+            )
+        }
+    }
+
+    /// El archivo cambió: vuelve a quedar pendiente y sus embeddings ya no valen.
+    func invalidateAnalysis(assetId: Int64) async throws {
+        let pool = try db.pool
+        try await pool.write { db in
+            try db.execute(sql: "DELETE FROM vision_analyses WHERE asset_id = ?", arguments: [assetId])
+            try db.execute(
+                sql: "UPDATE face_observations SET embedding = NULL, cluster_id = NULL WHERE asset_id = ?",
+                arguments: [assetId]
+            )
+        }
+    }
+
     // MARK: - Classifications
 
     /// Reemplaza las clasificaciones del asset; una lista vacía las borra.
@@ -34,6 +89,46 @@ final class VisionRepository: @unchecked Sendable {
                 .filter(VisionClassification.Columns.assetId == assetId)
                 .order(VisionClassification.Columns.confidence.desc)
                 .fetchAll(db)
+        }
+    }
+
+    /// Etiquetas detectadas y en cuántas fotos aparece cada una.
+    func labelCounts() async throws -> [(label: String, count: Int)] {
+        let pool = try db.pool
+        return try await pool.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT label, COUNT(*) AS n FROM vision_classifications
+                WHERE \(Self.liveAsset) GROUP BY label ORDER BY n DESC, label
+                """).map { ($0["label"], $0["n"]) }
+        }
+    }
+
+    /// Una fila por foto analizada, para exportar.
+    func analysisExport() async throws -> [(path: String, labels: String, persons: String, text: String)] {
+        let pool = try db.pool
+        return try await pool.read { db in
+            func grouped(_ sql: String) throws -> [Int64: [String]] {
+                try Row.fetchAll(db, sql: sql).reduce(into: [:]) { $0[$1[0], default: []].append($1[1]) }
+            }
+            let labels = try grouped("SELECT asset_id, label FROM vision_classifications ORDER BY confidence DESC")
+            let persons = try grouped("""
+                SELECT DISTINCT f.asset_id, p.name FROM face_observations f JOIN persons p ON p.id = f.person_id
+                WHERE f.is_confirmed = 1 ORDER BY p.name
+                """)
+            let texts = try grouped("SELECT asset_id, text FROM ocr_fts")
+            return try Row.fetchAll(db, sql: """
+                SELECT id, file_path FROM assets
+                WHERE deleted_at IS NULL AND id IN (SELECT asset_id FROM vision_analyses)
+                ORDER BY file_path
+                """).map { row in
+                let id: Int64 = row["id"]
+                return (
+                    row["file_path"],
+                    labels[id, default: []].joined(separator: ", "),
+                    persons[id, default: []].joined(separator: ", "),
+                    texts[id, default: []].joined(separator: " ")
+                )
+            }
         }
     }
 

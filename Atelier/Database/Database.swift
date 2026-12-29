@@ -91,6 +91,9 @@ final class Database: @unchecked Sendable {
         migrator.registerMigration("M008_FaceEmbeddingVersion") { db in
             try M008_FaceEmbeddingVersion.migrate(db)
         }
+        migrator.registerMigration("M009_VisionAnalyses") { db in
+            try M009_VisionAnalyses.migrate(db)
+        }
         return migrator
     }
 }

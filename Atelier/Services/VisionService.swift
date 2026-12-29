@@ -70,6 +70,9 @@ actor VisionService {
         return try runFaceDetection(on: image)
     }
 
+    /// Todas las etiquetas que Vision puede asignar, en inglés.
+    static let supportedLabels: [String] = (try? VNClassifyImageRequest().supportedIdentifiers()) ?? []
+
     // Las peticiones de Vision se ejecutan de forma síncrona dentro de
     // perform(); con continuation + completion handler, un error reanudaba
     // la continuación dos veces (handler y catch) y abortaba el proceso.

@@ -10,7 +10,7 @@ La especificación completa (visión, stack, arquitectura, roadmap) vive en `doc
 
 | Fase | Estado | Notas |
 |---|---|---|
-| 0 · Setup | ✅ | SPM + GRDB, esquema versionado con 8 migraciones y backup automático antes de migrar, logging por subsistema |
+| 0 · Setup | ✅ | SPM + GRDB, esquema versionado con 9 migraciones y backup automático antes de migrar, logging por subsistema |
 | 1 · Esqueleto funcional | ✅ | Library roots con security-scoped bookmarks, watcher por sondeo, scan async, hashing SHA256, thumbnails (Quick Look + AVAsset), grid con `NSCollectionView` masonry, lightbox con navegación por teclado, monitor de volúmenes |
 | 2 · Apple Vision | ✅ | OCR, clasificación y detección de rostros. El buscador combina nombre, texto OCR, clasificación, tags y personas (las etiquetas de Vision están en inglés) |
 | 3 · Tags y personas | 🟡 parcial | CRUD de tags y personas, sidebar con namespaces, clustering de caras con AdaFace (CoreML) y sheet de revisión, asignación de personas. Falta drag-to-tag, autocomplete y smart collections |
@@ -44,7 +44,7 @@ La especificación completa (visión, stack, arquitectura, roadmap) vive en `doc
 ```
 Atelier/
   App/                 # Entry point (AtelierApp.swift) y composición de servicios
-  Database/            # GRDB stack, migraciones (M001..M008), repositorios
+  Database/            # GRDB stack, migraciones (M001..M009), repositorios
   FileSystem/          # BookmarkManager, FileHasher, FileWatcher, VolumeMonitor
   Models/              # Asset, Tag, Person, FaceObservation, LibraryRoot, Profile, ...
   Services/            # IndexingService, VisionService, FaceClusteringService,
